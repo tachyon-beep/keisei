@@ -6,7 +6,7 @@ import torch
 from keisei.config import HistoricalLibraryConfig
 from keisei.db import init_db
 from keisei.training.historical_library import HistoricalLibrary
-from keisei.training.opponent_store import OpponentStore, Role
+from keisei.training.opponent_store import EntryStatus, OpponentStore, Role
 
 pytestmark = pytest.mark.integration
 
@@ -147,16 +147,42 @@ class TestRefresh:
         library.refresh(100)
         slots = library.get_slots()
         filled = [s for s in slots if s.entry_id is not None]
-        # 2 candidates, targets at E=100 are [1,3,10,32,100].
-        # Epoch 5 snaps to target 3 (dist=2, threshold=1.0 → rejected) or target 10 (dist=5).
-        # Epoch 10 snaps to target 10 (dist=0).
-        # With proximity threshold, at least epoch 10→target 10 always fills.
-        assert len(filled) >= 1
-        assert len(filled) <= 2
-        for s in slots:
-            if s.entry_id is not None:
-                # Fewer candidates than slots → fallback mode
-                assert s.selection_mode == "fallback"
+        # Epoch 5 misses the proximity threshold and must be backfilled.
+        assert sorted(s.entry_id for s in filled) == [e1.id, e2.id]
+        assert all(s.selection_mode == "fallback" for s in filled)
+
+    @pytest.mark.parametrize("retire_promotion", [False, True])
+    def test_benchmark_uses_only_earlier_original_frozen_weights(self, library_setup, retire_promotion):
+        library, store = library_setup
+        model = torch.nn.Linear(1, 1)
+        original = store.add_entry(model, "resnet", {}, epoch=0, role=Role.RECENT_FIXED)
+        dynamic_clone = store.clone_entry(original.id, Role.DYNAMIC, "admit")
+        store.retire_entry(dynamic_clone.id, "evict")
+        with store.transaction():
+            store._conn.execute(
+                "UPDATE league_entries SET status = ? WHERE id = ?",
+                (EntryStatus.ARCHIVED, original.id),
+            )
+
+        # A new Frontier copy of a trained Dynamic still reports epoch 1.
+        dynamic = store.add_entry(model, "resnet", {}, epoch=1, role=Role.DYNAMIC)
+        store.save_weights(dynamic.id, torch.nn.Linear(1, 1).state_dict())
+        store.increment_update_count(dynamic.id)
+        promoted = store.clone_entry(dynamic.id, Role.FRONTIER_STATIC, "promote")
+        store.retire_entry(dynamic.id, "evict")
+        if retire_promotion:
+            store.retire_entry(promoted.id, "replace")
+        retired = store.add_entry(model, "resnet", {}, epoch=3, role=Role.DYNAMIC)
+        store.retire_entry(retired.id, "evict without updates")
+        store.add_entry(model, "resnet", {}, epoch=10, role=Role.DYNAMIC)
+        earlier = store.add_entry(model, "resnet", {}, epoch=5, role=Role.FRONTIER_STATIC)
+        store.add_entry(model, "resnet", {}, epoch=100, role=Role.RECENT_FIXED)
+        store.add_entry(model, "resnet", {}, epoch=101, role=Role.RECENT_FIXED)
+
+        library.refresh(100, prior_only=True)
+        filled = [slot for slot in library.get_slots() if slot.entry_id is not None]
+        assert sorted((s.actual_epoch, s.entry_id) for s in filled) == [(0, original.id), (5, earlier.id)]
+        assert all(s.selection_mode == "fallback" for s in filled)
 
     def test_prefers_retired_over_active(self, library_setup):
         library, store = library_setup
@@ -168,15 +194,8 @@ class TestRefresh:
 
         library.refresh(100)
         slots = library.get_slots()
-        # Targets at E=100: [1, 3, 10, 32, 100]. Only target=100 is within
-        # proximity threshold of epoch-100 candidates (dist=0).
-        # _snap_to_nearest prefers retired entries on distance ties.
-        filled = [s for s in slots if s.entry_id is not None]
-        assert len(filled) >= 1, "At least one slot should be filled"
-        # The slot targeting epoch 100 should prefer the retired entry
-        slot_100 = [s for s in slots if s.target_epoch == 100]
-        assert len(slot_100) == 1, "Exactly one slot targets epoch 100"
-        assert slot_100[0].entry_id == retired.id
+        # The active copy must not consume a second slot in the fallback pass.
+        assert [(s.target_epoch, s.entry_id) for s in slots if s.entry_id is not None] == [(100, retired.id)]
 
 
 class TestProximityThreshold:

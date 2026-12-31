@@ -1,6 +1,7 @@
 """Integration tests for KataGoTrainingLoop (real DB, checkpoints, pool store)."""
 
 import dataclasses
+import logging
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -250,6 +251,27 @@ class TestSplitMergeIntegration:
         loop = KataGoTrainingLoop(katago_config, vecenv=mock_env)
         loop.run(num_epochs=1, steps_per_epoch=4)
         assert loop.global_step == 4
+
+
+@pytest.mark.parametrize("lambda_score, expected_loss, expected_log", [(0.0, None, "n/a"), (0.02, 0.0, "0.0000")])
+def test_score_loss_distinguishes_disabled_and_perfect_predictions(
+    katago_config, caplog, lambda_score, expected_loss, expected_log,
+):
+    params = {**katago_config.training.algorithm_params, "lambda_score": lambda_score, "epochs_per_batch": 1}
+    training = dataclasses.replace(katago_config.training, algorithm_params=params)
+    loop = KataGoTrainingLoop(
+        dataclasses.replace(katago_config, training=training), vecenv=_make_mock_katago_vecenv(material_balance=0),
+    )
+    with torch.no_grad():
+        loop._base_model.score_fc2.weight.zero_()
+        loop._base_model.score_fc2.bias.zero_()
+    with caplog.at_level(logging.INFO, logger="keisei.training.katago_loop"):
+        loop.run(num_epochs=1, steps_per_epoch=1)
+
+    with sqlite3.connect(loop.db_path) as db:
+        (score_loss,) = db.execute("SELECT score_loss FROM metrics").fetchone()
+    assert score_loss == expected_loss
+    assert f"score={expected_log}" in caplog.text
 
 
 def test_mixed_game_endings_share_a_denominator_and_persist_diagnostics(katago_config):

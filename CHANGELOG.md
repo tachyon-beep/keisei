@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently dropping work.
 
 ### Fixed
+- Tournament workers recover abandoned jobs after a smaller restart. Historical
+  benchmarks wait for earlier ratings and use distinct, frozen learner snapshots.
+- The dashboard follows tournament mode changes on resume, counts completed rounds
+  without rescanning old pairings, corrects legacy win percentages and leaves
+  unmeasured material loss blank. Distributed diagnostics respect learner groups.
+- Newly saved MLP, ResNet and Transformer checkpoints retain their model settings.
+  Rebuild `shogi-gym` and regenerate partial-game datasets to include starting
+  SFEN move numbers in replay features.
 - **Following and replay recovery** — resuming a pause from the latest match feed
   follows subsequent matches; explicit saved-match links retain their identity.
   Out-of-range positions stay pinned, live scrubbing avoids redundant archive

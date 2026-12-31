@@ -9,8 +9,10 @@ import numpy as np
 import pytest
 import torch
 
-from keisei.training.evaluate import EvalResult, main, run_evaluation
-from keisei.training.model_registry import build_model
+from keisei.training.checkpoint import save_checkpoint
+from keisei.training.demonstrator import _get_policy_flat
+from keisei.training.evaluate import EvalResult, _load_model, main, run_evaluation
+from keisei.training.model_registry import build_model, validate_model_params
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -175,6 +177,24 @@ def test_invalid_game_budget_rejected_before_loading(kwargs):
         run_evaluation(checkpoint_a="a.pt", checkpoint_b="b.pt", **kwargs)
 
 
+@pytest.mark.parametrize(("architecture", "params"), [
+    ("mlp", _MLP),
+    ("resnet", {"hidden_size": 4, "num_layers": 1}),
+    ("transformer", {"d_model": 4, "nhead": 2, "num_layers": 1}),
+    ("se_resnet", _SE),
+])
+def test_evaluation_reconstructs_registered_checkpoint_without_overrides(tmp_path, architecture, params):
+    model = build_model(architecture, params).eval()
+    path = tmp_path / "training.pt"
+    save_checkpoint(path, model, torch.optim.Adam(model.parameters()), epoch=1, step=10)
+
+    restored = _load_model(path, architecture=None, params=None, config=None, device="cpu", side="a")
+    assert restored.params == validate_model_params(architecture, params)
+    obs = torch.linspace(0, 1, 50 * 9 * 9).reshape(1, 50, 9, 9)
+    with torch.inference_mode():
+        torch.testing.assert_close(_get_policy_flat(restored(obs), 1), _get_policy_flat(model(obs), 1))
+
+
 def test_training_and_league_metadata_with_nondefault_models(tmp_path, game):
     training = tmp_path / "training.pt"
     league = tmp_path / "weights.pt"
@@ -249,8 +269,6 @@ class TestGetPolicyFlat:
 
     def test_tuple_output(self):
         """BaseModel returns (policy, value) tuple -- policy is returned as-is."""
-        from keisei.training.demonstrator import _get_policy_flat
-
         policy = torch.randn(2, 11259)
         value = torch.randn(2, 1)
         result = _get_policy_flat((policy, value), batch_size=2)
@@ -258,8 +276,6 @@ class TestGetPolicyFlat:
 
     def test_object_output(self):
         """KataGoBaseModel returns an object with .policy_logits shaped (B, 9, 9, 139)."""
-        from keisei.training.demonstrator import _get_policy_flat
-
         output = MagicMock()
         output.policy_logits = torch.randn(2, 9, 9, 139)
         result = _get_policy_flat(output, batch_size=2)

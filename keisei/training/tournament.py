@@ -295,28 +295,29 @@ class LeagueTournament:
                     except Exception:
                         logger.debug("Style profiling failed", exc_info=True)
 
-                # Run historical gauntlet if due (Phase 2)
-                if (
-                    self.gauntlet
-                    and self.learner_entry_id is not None
-                    and self.historical_library
-                    and self.gauntlet.is_due(epoch)
-                    and not self._stop_event.is_set()
-                ):
-                    try:
-                        self.historical_library.refresh(epoch)
-                        slots = self.historical_library.get_slots()
-                        learner_entry = self.store.get_entry(self.learner_entry_id)
-                        if learner_entry and slots:
-                            self.gauntlet.run_gauntlet(
-                                epoch, learner_entry, slots, vecenv=vecenv,
-                            )
-                    except Exception:
-                        logger.exception("Gauntlet failed at epoch %d", epoch)
+                try:
+                    self._run_gauntlet_if_due(epoch, vecenv)
+                except Exception:
+                    logger.exception("Gauntlet failed at epoch %d", epoch)
         except Exception:
             logger.exception("Tournament thread crashed")
         finally:
             logger.info("Tournament thread stopped")
+
+    def _run_gauntlet_if_due(self, epoch: int, vecenv: object) -> None:
+        learner_id = self.learner_entry_id
+        if (self.gauntlet is None or self.historical_library is None or learner_id is None
+                or not self.gauntlet.is_due(epoch) or self._stop_event.is_set()):
+            return
+
+        # The trainer can refresh display slots to include the current epoch.
+        # Capture the strictly earlier benchmark slots before releasing the writer.
+        with self.store.transaction(immediate=True):
+            self.historical_library.refresh(epoch, prior_only=True)
+            slots = self.historical_library.get_slots()
+        learner_entry = self.store.get_entry(learner_id)
+        if learner_entry and slots:
+            self.gauntlet.run_gauntlet(epoch, learner_entry, slots, vecenv=vecenv)
 
     # ── Tournament stats ──────────────────────────────────────
 

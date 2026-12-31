@@ -54,10 +54,9 @@ from keisei.db.training_state import (
     write_training_state,
 )
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
-# DDL execution order is preserved from the pre-split ``init_db`` so the
-# resulting schema is byte-equivalent.
+# The pairing queue must exist before the round accounting triggers.
 _SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);\n"
 )
@@ -69,11 +68,11 @@ _DDL_MODULES = (
     head_to_head,
     historical,
     gauntlet,
+    tournament_queue,
     tournament,
     game_features,
     showcase,
     style_profiles,
-    tournament_queue,
 )
 
 

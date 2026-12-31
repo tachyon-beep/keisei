@@ -40,6 +40,7 @@ class ResidualBlock(nn.Module):
 class ResNetModel(BaseModel):
     def __init__(self, params: ResNetParams) -> None:
         super().__init__()
+        self.params = params
         ch = params.hidden_size
 
         self.input_conv = nn.Conv2d(self.OBS_CHANNELS, ch, 3, padding=1, bias=False)

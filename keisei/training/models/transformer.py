@@ -32,6 +32,7 @@ class TransformerParams:
 class TransformerModel(BaseModel):
     def __init__(self, params: TransformerParams) -> None:
         super().__init__()
+        self.params = params
         d = params.d_model
 
         self.input_proj = nn.Linear(self.OBS_CHANNELS, d)

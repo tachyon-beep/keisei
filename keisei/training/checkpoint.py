@@ -12,6 +12,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from keisei.training.model_registry import get_model_architecture
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +74,8 @@ def save_checkpoint(
     # visible GPUs and crashes on resume if GPU count changes).
     if torch.cuda.is_available():
         data["rng_states"]["torch_cuda"] = torch.cuda.get_rng_state()
+    if architecture is None:
+        architecture = get_model_architecture(model)
     if architecture is not None:
         data["architecture"] = architecture
     params = getattr(model, "params", None)

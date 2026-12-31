@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -16,11 +19,14 @@ from keisei.db.tournament_queue import (
     claim_next_gauntlet,
     claim_next_pairing,
     claim_next_pairings_batch,
+    enqueue_gauntlet,
     enqueue_pairings,
+    finish_gauntlet,
     get_active_queue_depth,
     get_round_status,
     get_worker_health,
     mark_pairing_done,
+    register_worker,
     release_dynamic_update,
     reset_stale_playing,
     write_worker_heartbeat,
@@ -270,10 +276,49 @@ class TestPairingQueueOps:
         assert get_active_queue_depth(db) == 2
 
 
+def _enqueue_benchmarks(db: str) -> None:
+    later, earlier = _seed_entries(db, 2)
+    with closing(_connect(db)) as conn, conn:
+        for epoch, learner in ((10, later), (5, earlier)):
+            enqueue_gauntlet(conn, epoch=epoch, learner_entry_id=learner, games_per_matchup=4, num_slots=1)
+    enqueue_pairings(db, round_id=1, epoch=5, pairings=[(earlier, later, 1)])
+
+
+def test_gauntlets_serialize_in_epoch_order_without_blocking_pairings(db: str) -> None:
+    _enqueue_benchmarks(db)
+    ready = threading.Barrier(2)
+
+    def claim(worker_id: str) -> tuple[str, int | None]:
+        ready.wait()
+        benchmark = claim_next_gauntlet(db, worker_id=worker_id)
+        return worker_id, benchmark.epoch if benchmark else None
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        claims = dict(workers.map(claim, ("a", "b")))
+    owner, other = ("a", "b") if claims["a"] else ("b", "a")
+    assert claims == {owner: 5, other: None}
+    batch = claim_next_pairings_batch(db, worker_id=other, limit=1, current_epoch=5, max_staleness_epochs=1)
+    assert len(batch) == 1
+
+    finish_gauntlet(db, epoch=5, worker_id=owner, status="pending")
+    resumed = claim_next_gauntlet(db, worker_id=other)
+    assert resumed is not None and resumed.epoch == 5
+    assert claim_next_gauntlet(db, worker_id=owner) is None
+    finish_gauntlet(db, epoch=5, worker_id=other, status="done")
+    later = claim_next_gauntlet(db, worker_id=owner)
+    assert later is not None and later.epoch == 10
+
+
 # ── Batch claim ──────────────────────────────────────────────────────
 
 
-def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("blocked", [False, True])
+def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch, blocked: bool) -> None:
+    if blocked:
+        _enqueue_benchmarks(db)
+        assert claim_next_gauntlet(db, worker_id="busy") is not None
+        assert claim_next_pairing(db, worker_id="other") is not None
+
     def read_only(path: str) -> sqlite3.Connection:
         conn = _connect(path)
         conn.execute("PRAGMA query_only = ON")
@@ -488,6 +533,16 @@ class TestBatchClaim:
 
 
 class TestWorkerHeartbeat:
+    def test_duplicate_start_cannot_replace_a_live_owner(self, db: str) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        register_worker(db, worker_id="w0", pid=os.getpid(), device="cpu")
+        assert claim_next_pairing(db, worker_id="w0") is not None
+        with pytest.raises(RuntimeError, match="already running"):
+            register_worker(db, worker_id="w0", pid=2**30, device="cpu")
+        assert reset_stale_playing(db, worker_id="w0") == 0
+        assert get_round_status(db, 1) == {"playing": 1}
+
     def test_write_and_read(self, db: str) -> None:
         write_worker_heartbeat(db, worker_id="w0", pid=1234, device="cuda:1")
         health = get_worker_health(db, stale_after_seconds=60)

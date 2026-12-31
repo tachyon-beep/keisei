@@ -24,11 +24,13 @@ class MLPParams:
 class MLPModel(BaseModel):
     def __init__(self, params: MLPParams) -> None:
         super().__init__()
+        # The frozen dataclass still contains the caller's mutable list.
+        self.params = MLPParams(hidden_sizes=list(params.hidden_sizes))
         input_size = self.OBS_CHANNELS * self.BOARD_SIZE * self.BOARD_SIZE
 
         layers: list[nn.Module] = []
         prev_size = input_size
-        for size in params.hidden_sizes:
+        for size in self.params.hidden_sizes:
             layers.append(nn.Linear(prev_size, size))
             layers.append(nn.LayerNorm(size))
             layers.append(nn.ReLU())

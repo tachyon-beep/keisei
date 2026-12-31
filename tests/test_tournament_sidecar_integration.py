@@ -23,7 +23,13 @@ import torch
 from keisei.config import ConcurrencyConfig, GauntletConfig, HistoricalLibraryConfig, MatchSchedulerConfig, RoleEloConfig
 from keisei.db import _connect, init_db
 from keisei.db.gauntlet import read_gauntlet_history
-from keisei.db.tournament_queue import claim_next_gauntlet, enqueue_pairings, get_round_status, reset_stale_playing
+from keisei.db.tournament_queue import (
+    claim_next_gauntlet,
+    enqueue_pairings,
+    get_round_status,
+    reset_stale_playing,
+    write_worker_heartbeat,
+)
 from keisei.training.concurrent_matches import MatchResult, RoundStats
 from keisei.training.historical_library import HistoricalLibrary
 from keisei.training.match_scheduler import MatchScheduler
@@ -306,6 +312,11 @@ def test_crash_and_interruption_recover_only_unrated_slots(benchmark_store: Oppo
     assert first["historical_slot"] == 0
     assert first["wins"] == 4
 
+    # The old pool crashed while a worker absent from the new pool owned
+    # the unfinished benchmark. Its committed slot must not be rated again.
+    write_worker_heartbeat(store.db_path, worker_id="worker-5", pid=2**30, device="cpu")
+    abandoned = claim_next_gauntlet(store.db_path, worker_id="worker-5")
+    assert abandoned is not None and [slot["slot_index"] for slot in abandoned.slots] == [1]
     _run_sidecar(store, stop_after_batches=2)
     row0, row1 = read_gauntlet_history(store.db_path)["results"]
     assert row0 == first

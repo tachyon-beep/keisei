@@ -102,6 +102,28 @@ def test_metrics_migrate_without_fabricating_historical_diagnostics(db: Path) ->
     assert after["score_loss"] == 0.05 and after["approx_kl"] == 0.0
 
 
+@pytest.mark.parametrize("version", [9, 10])
+def test_legacy_colour_rates_share_the_ended_game_denominator(db: Path, version: int) -> None:
+    # One black win and one cutoff, then a win each, one draw and one cutoff.
+    write_metrics(str(db), {"black_win_rate": 1, "white_win_rate": 0, "draw_rate": 0, "truncation_rate": 0.5})
+    write_metrics(str(db), {"black_win_rate": 1 / 3, "white_win_rate": 1 / 3, "draw_rate": 0.25, "truncation_rate": 0.25})
+    write_metrics(str(db), {"truncation_rate": 1})
+    if version == 10:
+        # Resumed DBs already contain new rows, even when score loss wasn't measured.
+        write_metrics(str(db), {"black_win_rate": 0, "white_win_rate": 0.5, "draw_rate": 0,
+                                "truncation_rate": 0.5, "entropy_coeff": 0.0})
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE schema_version SET version = ?", (version,))
+    init_db(str(db))
+    init_db(str(db))
+    first, second, cutoffs, *current = read_metrics_since(str(db), 0)
+    assert (first["black_win_rate"], first["white_win_rate"], first["truncation_rate"]) == (0.5, 0, 0.5)
+    assert [second[key] for key in ("black_win_rate", "white_win_rate", "draw_rate", "truncation_rate")] == [0.25] * 4
+    assert cutoffs["black_win_rate"] is None and cutoffs["white_win_rate"] is None
+    if version == 10:
+        assert current[0]["white_win_rate"] == 0.5
+
+
 def test_metrics_since_filters(db: Path) -> None:
     for i in range(5):
         write_metrics(str(db), {"epoch": i, "step": i * 10})
@@ -450,6 +472,45 @@ class TestTournamentStats:
         stats = read_tournament_stats(str(db))
         assert stats is not None
         assert stats["sidecar"]["games_last_5m"] == 6
+
+    def test_completed_rounds_survive_migration_retries_and_reopened_rounds(self, db: Path) -> None:
+        from keisei.db.tournament_queue import mark_pairing_done
+
+        def completed() -> int:
+            stats = read_tournament_stats(str(db))
+            assert stats is not None
+            return stats["sidecar"]["completed_rounds"]
+
+        insert = (
+            "INSERT INTO tournament_pairing_queue "
+            "(round_id, entry_a_id, entry_b_id, games_target, enqueued_epoch, status) VALUES (?, 1, 2, 1, 3, ?)"
+        )
+        with sqlite3.connect(db) as conn:
+            conn.executemany(insert, [(1, "done"), (1, "done"), (2, "playing"), (2, "done"),
+                                      (3, "expired"), (4, "failed")])
+            conn.execute("UPDATE tournament_totals SET completed_rounds = 0")
+            conn.execute("UPDATE schema_version SET version = 10")
+        init_db(str(db))
+        assert completed() == 1
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE tournament_pairing_queue SET status = 'done' WHERE id = 3")
+            assert completed() == 1  # uncommitted result not visible to the dashboard
+            conn.rollback()
+        assert completed() == 1
+        mark_pairing_done(str(db), 3)
+        mark_pairing_done(str(db), 3)
+        assert completed() == 2
+        mark_pairing_done(str(db), 3, status="failed")
+        assert completed() == 1
+        with sqlite3.connect(db) as conn:
+            conn.execute(insert, (1, "pending"))
+        assert completed() == 0
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM tournament_pairing_queue WHERE status = 'pending'")
+        assert completed() == 1
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM tournament_pairing_queue WHERE round_id = 1")
+        assert completed() == 0
 
     def test_write_and_read_round_trip(self, db: Path) -> None:
         """Write a RoundStats-like object, read it back, verify all fields."""

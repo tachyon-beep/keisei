@@ -23,6 +23,7 @@ let component
 beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   history.replaceState(null, '', '/?view=training')
   window.dispatchEvent(new PopStateEvent('popstate'))
   games.set([]); metrics.set([])
@@ -44,6 +45,23 @@ it('shows the learner perspective and excludes unrelated recent matches', async 
   expect(card.textContent).toContain('Recent W/L/D')
 })
 
+
+it('distinguishes unmeasured material loss from a measured zero without relabelling W/D/L', async () => {
+  const card = document.querySelector('.player-panel')
+  const row = { value_loss: 0.25, value_accuracy: 0, score_loss: null }
+  metrics.set([row])
+  await tick()
+  expect(card.textContent).toContain('W/D/L loss')
+  expect(card.textContent).not.toContain('Material loss')
+  metrics.set([{ ...row, score_loss: 0 }])
+  await tick()
+  expect(card.textContent).toContain('Material loss')
+  expect(card.textContent).toContain('0.0000')
+  metrics.set([{ value_loss: 0.6 }])
+  await tick()
+  expect(card.textContent).toContain('Value loss')
+  expect(card.textContent).not.toContain('W/D/L loss')
+})
 
 const trainingLane = id => ({
   game_id: id, board_json: '[]', hands_json: '{}', move_history_json: '[]',

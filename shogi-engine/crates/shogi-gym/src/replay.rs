@@ -10,7 +10,6 @@ use crate::action_mapper::ActionMapper;
 use crate::katago_observation::{
     KATAGO_BUFFER_LEN, KATAGO_NUM_CHANNELS, KataGoObservationGenerator,
 };
-use crate::observation::ObservationGenerator;
 use crate::spatial_action_mapper::SpatialActionMapper;
 use crate::spectator_data::hand_piece_char;
 
@@ -78,11 +77,10 @@ pub fn replay_game(
     if n == 0 {
         return Err(PyValueError::new_err("game has no moves"));
     }
-    let mut game = match start_position {
-        "startpos" => GameState::with_max_ply(max_ply),
-        sfen => {
-            GameState::from_sfen(sfen, max_ply).map_err(|e| PyValueError::new_err(e.to_string()))?
-        }
+    let (mut game, ply_offset) = match start_position {
+        "startpos" => (GameState::with_max_ply(max_ply), 0),
+        sfen => GameState::from_sfen_with_ply_offset(sfen, max_ply)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?,
     };
     let mut observations = vec![0.0_f32; n * KATAGO_BUFFER_LEN];
     let mut policy = Vec::with_capacity(n);
@@ -107,9 +105,10 @@ pub fn replay_game(
             let action = SpatialActionMapper
                 .encode(mv, mover)
                 .map_err(PyRuntimeError::new_err)?;
-            generator.generate(
+            generator.generate_with_ply(
                 &game,
                 mover,
+                ply_offset.saturating_add(game.ply),
                 &mut observations[i * KATAGO_BUFFER_LEN..ply * KATAGO_BUFFER_LEN],
             );
             policy.push(action as i64);

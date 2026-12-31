@@ -151,6 +151,30 @@ def _migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
         _migrate_add_column(conn, "metrics", column, "REAL")
 
 
+def _migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
+    """Repair legacy outcome fractions and seed the incremental round count."""
+    # A v10 database may contain both formats. The v10 trainer always logs
+    # entropy_coeff; in v9 only the two colour rates excluded truncations.
+    # The excess-total guard also makes re-running this conversion harmless.
+    conn.execute(
+        """UPDATE metrics
+           SET black_win_rate = black_win_rate * (1 - truncation_rate),
+               white_win_rate = white_win_rate * (1 - truncation_rate)
+           WHERE entropy_coeff IS NULL AND approx_kl IS NULL AND score_loss IS NULL
+             AND truncation_rate > 0
+             AND COALESCE(black_win_rate, 0) + COALESCE(white_win_rate, 0)
+                 + COALESCE(draw_rate, 0) + truncation_rate > 1.000000001"""
+    )
+    conn.execute(
+        """UPDATE tournament_totals SET completed_rounds = (
+               SELECT COUNT(*) FROM (
+                   SELECT round_id FROM tournament_pairing_queue
+                   GROUP BY round_id HAVING MIN(status = 'done') = 1
+               )
+           ) WHERE id = 1"""
+    )
+
+
 # Migration registry: maps target version to the function that migrates
 # from (target - 1) → target.  Each function receives an open connection
 # and must be idempotent (safe to re-run on an already-migrated DB).
@@ -164,6 +188,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     8: _migrate_v7_to_v8,
     9: _migrate_v8_to_v9,
     10: _migrate_v9_to_v10,
+    11: _migrate_v10_to_v11,
 }
 
 

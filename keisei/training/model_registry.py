@@ -88,6 +88,14 @@ def build_model(architecture: str, params: dict[str, Any]) -> nn.Module:
     return spec.model_cls(validated_params)
 
 
+def get_model_architecture(model: nn.Module) -> str | None:
+    """Return the registry name for a concrete model, if registered."""
+    for name, spec in _REGISTRY.items():
+        if type(model) is spec.model_cls:
+            return name
+    return None
+
+
 def get_model_contract(architecture: str) -> str:
     """Return the value-head contract type for an architecture."""
     return _get_spec(architecture).contract

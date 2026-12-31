@@ -87,7 +87,16 @@ impl GameState {
     /// must have room to move, and each player may have only one unpromoted pawn
     /// per file.
     pub fn from_sfen(sfen: &str, max_ply: u32) -> Result<GameState, ShogiError> {
-        let position = Position::from_sfen(sfen)?;
+        Self::from_sfen_with_ply_offset(sfen, max_ply).map(|(game, _)| game)
+    }
+
+    /// Parse a playable SFEN and return the preceding ply count separately.
+    /// Only moves made from this position count toward history and termination.
+    pub fn from_sfen_with_ply_offset(
+        sfen: &str,
+        max_ply: u32,
+    ) -> Result<(GameState, u32), ShogiError> {
+        let (position, ply_offset) = Position::from_sfen_with_ply_offset(sfen)?;
         let mut kings = [0u8; 2];
         let mut material = [0u16; HandPieceType::COUNT];
         let mut pawn_files = [[false; 9]; 2];
@@ -143,7 +152,7 @@ impl GameState {
                 "nonmoving player's king cannot be in check".into(),
             ));
         }
-        Ok(game)
+        Ok((game, ply_offset))
     }
 
     /// Build a GameState from an already-constructed Position.

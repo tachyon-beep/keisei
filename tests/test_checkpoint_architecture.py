@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from keisei.training.checkpoint import load_checkpoint, save_checkpoint
+from keisei.training.model_registry import build_model
 from keisei.training.models.se_resnet import SEResNetModel, SEResNetParams
 
 pytestmark = pytest.mark.integration
@@ -35,6 +36,16 @@ def test_save_with_architecture_metadata(model):
         assert restored.params == model.params
 
 
+def test_mlp_checkpoint_keeps_layer_sizes_used_at_construction(tmp_path):
+    widths = [8, 4]
+    model = build_model("mlp", {"hidden_sizes": widths})
+    widths[0] = 16
+    path = tmp_path / "mlp.pt"
+    save_checkpoint(path, model, torch.optim.Adam(model.parameters()), 1, 0, architecture="mlp")
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    assert checkpoint["model_params"] == {"hidden_sizes": [8, 4]}
+
+
 def test_load_with_architecture_check(model):
     optimizer = torch.optim.Adam(model.parameters())
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -58,8 +69,12 @@ def test_load_legacy_checkpoint_no_architecture(model):
     optimizer = torch.optim.Adam(model.parameters())
     with tempfile.TemporaryDirectory() as tmpdir:
         path = Path(tmpdir) / "test.pt"
-        # Save without architecture (legacy format)
-        save_checkpoint(path, model, optimizer, 5, 50)
+        torch.save({
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "epoch": 5,
+            "step": 50,
+        }, path)
         meta = load_checkpoint(path, model, optimizer)
         assert meta["epoch"] == 5
 

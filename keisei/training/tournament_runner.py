@@ -37,7 +37,7 @@ from keisei.db.tournament_queue import (
     complete_claim,
     finish_gauntlet,
     mark_pairing_done,
-    reset_stale_playing,
+    register_worker,
     write_worker_heartbeat,
 )
 from keisei.training.concurrent_matches import (
@@ -133,12 +133,11 @@ class TournamentWorker:
                 logger.exception("Failed to publish tournament heartbeat")
 
     def _startup_sweep(self) -> None:
-        n = reset_stale_playing(self.db_path, worker_id=self.worker_id)
+        n = register_worker(
+            self.db_path, worker_id=self.worker_id, pid=os.getpid(), device=str(self.device),
+        )
         if n > 0:
-            logger.info(
-                "Startup sweep: reset %d interrupted tournament jobs for worker %s",
-                n, self.worker_id,
-            )
+            logger.info("Startup sweep: reset %d interrupted tournament jobs", n)
 
     def run(self) -> None:
         """Claim, play and record batches while publishing worker liveness."""
@@ -147,7 +146,6 @@ class TournamentWorker:
             self.worker_id, self.device,
             self.concurrency.parallel_matches, self.concurrency.total_envs,
         )
-        self._startup_sweep()
         # Bursts of concurrent commits can outlast the 5s dashboard timeout.
         # Wait for the writer on this thread's rating connection only, before
         # reading Elo; never retry a potentially committed result.
@@ -167,7 +165,7 @@ class TournamentWorker:
         vecenv = self._vecenv_factory()
 
         batch_size = BATCH_OVERCLAIM_FACTOR * self.concurrency.parallel_matches
-        self._heartbeat()
+        self._startup_sweep()
         heartbeat = threading.Thread(target=self._heartbeat_loop, name="tournament-heartbeat", daemon=True)
         heartbeat.start()
         try:
@@ -382,7 +380,7 @@ class TournamentWorker:
         # One batch can cover part of a round or span several rounds. Use it
         # only for throughput; round completion comes from the durable queue.
         try:
-            write_tournament_stats(self.db_path, stats)
+            write_tournament_stats(self.db_path, stats, mode="sidecar")
         except sqlite3.Error:
             logger.exception("Failed to publish tournament batch statistics")
         if stats.round_duration_s > 0:

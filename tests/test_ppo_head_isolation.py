@@ -88,6 +88,8 @@ def test_ppo_unused_nan_head_cannot_poison_shared_parameters(use_adapter, ignore
     buffer = _buffer(ppo, -1 if ignored_head == "value" else 0)
     metrics = ppo.update(buffer, torch.zeros(2), value_adapter=adapter)
     assert all(torch.isfinite(torch.tensor(value)) for value in metrics.values())
+    if ignored_head == "score":
+        assert metrics["score_loss"] == 0.0
     assert torch.isfinite(model.trunk.weight).all()
     assert torch.isfinite(model.trunk.weight.grad).all()
     assert getattr(model, ignored_head).weight.grad is None

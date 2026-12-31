@@ -66,10 +66,10 @@ class _ValueMetrics:
         bins = (confidence * self.gaps.numel()).long().clamp_max_(self.gaps.numel() - 1)
         self.gaps.scatter_add_(0, bins, confidence - correct)
 
-    def result(self, distributed: bool = False) -> dict[str, float]:
+    def result(self, group: dist.ProcessGroup | None = None) -> dict[str, float]:
         totals = torch.cat((self.predictions, self.correct.reshape(1), self.gaps))
-        if distributed:
-            dist.all_reduce(totals)
+        if group is not None:
+            dist.all_reduce(totals, group=group)
         wins, draws, losses, correct, *gaps = totals.tolist()
         n = wins + draws + losses
         if not n:
@@ -693,7 +693,9 @@ class KataGoPPOAlgorithm:
         self._timing_events["gae_ms"].clear()
 
         device = next(self.model.parameters()).device
-        if isinstance(self.forward_model, DistributedDataParallel):
+        group = self.forward_model.process_group if isinstance(self.forward_model, DistributedDataParallel) else None
+        world_size = dist.get_world_size(group) if group is not None else 1
+        if group is not None:
             # Every rank must enter the same number of forwards, backwards and
             # validation collectives. Coordinate before flatten can reject an
             # empty rank independently, and before any minibatch enters DDP.
@@ -701,8 +703,7 @@ class KataGoPPOAlgorithm:
                 [buffer._write_offset, self.params.batch_size, self.params.epochs_per_batch,
                  int(self.scaler.is_enabled())], device=device, dtype=torch.int64,
             )
-            group = self.forward_model.process_group
-            schedules = [torch.empty_like(schedule) for _ in range(dist.get_world_size(group))]
+            schedules = [torch.empty_like(schedule) for _ in range(world_size)]
             dist.all_gather(schedules, schedule, group=group)
             if any(int(other[0]) == 0 for other in schedules):
                 raise ValueError("DDP requires nonempty rollouts on every rank")
@@ -1069,16 +1070,14 @@ class KataGoPPOAlgorithm:
 
         buffer.clear()
 
-        distributed = isinstance(self.forward_model, DistributedDataParallel)
         sums = torch.stack((
             acc_policy_loss, acc_value_loss, acc_score_loss, acc_entropy, acc_grad_norm,
             acc_kl, acc_clipped, labelled_rows,
         ))
-        if distributed:
-            dist.all_reduce(sums)
-            dist.all_reduce(moments)
+        if group is not None:
+            dist.all_reduce(sums, group=group)
+            dist.all_reduce(moments, group=group)
             # Actor schedule and rejected optimizer steps are synchronized across ranks.
-            world_size = dist.get_world_size()
             actor_rows *= world_size
             total_samples *= world_size
             num_updates *= world_size
@@ -1097,7 +1096,7 @@ class KataGoPPOAlgorithm:
         total_variation = ret_sq - ret * ret / total_samples
         if total_variation > 0:
             metrics["explained_variance"] = 1 - max(0.0, adv_sq - adv * adv / total_samples) / total_variation
-        metrics.update(value_metrics.result(distributed))
+        metrics.update(value_metrics.result(group))
 
         self.forward_model.eval()
         return metrics

@@ -79,7 +79,7 @@ pub(crate) fn promoted_channel(pt: PieceType) -> usize {
 /// Generate the base 44 channels shared by all observation generators.
 /// Writes channels 0-43 into the first 44*81 elements of `buffer`.
 /// Buffer must have length >= 44 * NUM_SQUARES.
-pub fn generate_base_channels(state: &GameState, perspective: Color, buffer: &mut [f32]) {
+pub fn generate_base_channels(state: &GameState, perspective: Color, ply: u32, buffer: &mut [f32]) {
     assert!(
         buffer.len() >= 44 * NUM_SQUARES,
         "generate_base_channels requires buffer.len() >= {} (got {})",
@@ -150,7 +150,7 @@ pub fn generate_base_channels(state: &GameState, perspective: Color, buffer: &mu
     let move_count = if state.max_ply == 0 {
         0.0_f32
     } else {
-        (state.ply as f32 / state.max_ply as f32).clamp(0.0, 1.0)
+        (ply as f32 / state.max_ply as f32).clamp(0.0, 1.0)
     };
     let start = 43 * NUM_SQUARES;
     buffer[start..start + NUM_SQUARES].fill(move_count);
@@ -210,7 +210,7 @@ impl ObservationGenerator for DefaultObservationGenerator {
         buffer.fill(0.0);
 
         // Channels 0-43: shared base channels
-        generate_base_channels(state, perspective, buffer);
+        generate_base_channels(state, perspective, state.ply, buffer);
 
         // Channels 44-45 are already zeroed by the initial fill(0.0).
     }

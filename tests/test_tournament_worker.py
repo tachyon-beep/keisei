@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -13,9 +16,12 @@ import torch
 from keisei.config import ConcurrencyConfig
 from keisei.db import _connect, init_db, read_tournament_stats
 from keisei.db.tournament_queue import (
+    claim_next_gauntlet,
     claim_next_pairing,
+    enqueue_gauntlet,
     enqueue_pairings,
     get_round_status,
+    write_worker_heartbeat,
 )
 from keisei.training.concurrent_matches import MatchResult, RoundStats
 from keisei.training.opponent_store import OpponentEntry, OpponentStore
@@ -613,6 +619,72 @@ class TestLifecycle:
         worker = _make_worker(db, league_dir, concurrency, stop_event=stop)
         worker.run()
         assert worker._pairings_done == 0
+
+    @pytest.mark.parametrize(
+        ("owner", "pid", "stale_heartbeat"),
+        [
+            ("worker-5", None, False),  # No replacement worker or heartbeat.
+            ("worker-5", 2**30, False),  # Crash immediately after publishing.
+            ("worker-5", 2**30, True),
+            pytest.param(
+                "worker-5", os.getpid(), True, id="recycled-pid",
+                marks=pytest.mark.skipif(sys.platform != "linux", reason="requires Linux process start time"),
+            ),
+            ("test-w0", 2**30, False),  # Inspect the old PID before registering.
+        ],
+    )
+    def test_restart_recovers_interrupted_jobs(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+        owner: str, pid: int | None, stale_heartbeat: bool,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        with closing(_connect(db)) as conn, conn:
+            enqueue_gauntlet(conn, epoch=5, learner_entry_id=a, games_per_matchup=4, num_slots=1)
+        if pid is not None:
+            write_worker_heartbeat(db, worker_id=owner, pid=pid, device="cpu")
+        pairing = claim_next_pairing(db, worker_id=owner)
+        benchmark = claim_next_gauntlet(db, worker_id=owner)
+        assert pairing is not None and benchmark is not None
+        if stale_heartbeat:
+            with closing(_connect(db)) as conn, conn:
+                conn.execute("UPDATE tournament_worker_heartbeat SET last_seen = '2000-01-01T00:00:00Z'")
+
+        worker = _make_worker(db, league_dir, concurrency)
+        try:
+            worker._startup_sweep()
+            reclaimed = claim_next_pairing(db, worker_id=worker.worker_id)
+            assert reclaimed is not None and reclaimed.id == pairing.id
+            assert claim_next_gauntlet(db, worker_id=worker.worker_id) == benchmark
+        finally:
+            worker.store.close()
+
+    def test_restart_leaves_live_workers_slow_matches_alone(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3), (a, b, 3)])
+        with closing(_connect(db)) as conn, conn:
+            enqueue_gauntlet(conn, epoch=5, learner_entry_id=a, games_per_matchup=4, num_slots=1)
+        write_worker_heartbeat(db, worker_id="live", pid=os.getpid(), device="cpu")
+        assert claim_next_pairing(db, worker_id="live") is not None
+        assert claim_next_gauntlet(db, worker_id="live") is not None
+        with closing(_connect(db)) as conn, conn:
+            for table in ("tournament_pairing_queue", "tournament_gauntlet_queue"):
+                conn.execute(f"UPDATE {table} SET claimed_at = '2000-01-01T00:00:00Z' WHERE status = 'playing'")
+        write_worker_heartbeat(db, worker_id="removed", pid=2**30, device="cpu")
+        lost = claim_next_pairing(db, worker_id="removed")
+        assert lost is not None
+
+        worker = _make_worker(db, league_dir, concurrency)
+        try:
+            worker._startup_sweep()
+            recovered = claim_next_pairing(db, worker_id=worker.worker_id)
+            assert recovered is not None and recovered.id == lost.id
+            assert claim_next_pairing(db, worker_id=worker.worker_id) is None
+            assert claim_next_gauntlet(db, worker_id=worker.worker_id) is None
+        finally:
+            worker.store.close()
 
     @pytest.mark.parametrize("legacy_queue", [False, True])
     def test_startup_sweep_resets_own_pairings(

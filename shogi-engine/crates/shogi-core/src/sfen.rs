@@ -171,6 +171,10 @@ impl Position {
 
     /// Parse a SFEN string into a `Position`.
     pub fn from_sfen(sfen: &str) -> Result<Position, ShogiError> {
+        Self::from_sfen_with_ply_offset(sfen).map(|(position, _)| position)
+    }
+
+    pub(crate) fn from_sfen_with_ply_offset(sfen: &str) -> Result<(Position, u32), ShogiError> {
         let parts: Vec<&str> = sfen.split_whitespace().collect();
         if parts.len() != 4 {
             return Err(ShogiError::InvalidSfen(format!(
@@ -182,13 +186,13 @@ impl Position {
         let board_str = parts[0];
         let side_str = parts[1];
         let hands_str = parts[2];
-        // Positions carry no history, but the move-number field must still be
-        // well formed. Serialization deliberately normalizes it to 1.
-        if !parts[3].bytes().all(|ch| ch.is_ascii_digit())
-            || parts[3].parse::<u32>().ok().filter(|n| *n > 0).is_none()
-        {
-            return Err(ShogiError::InvalidSfen("invalid move number".into()));
-        }
+        // SFEN numbers the next move starting at one, not the plies already played.
+        let ply_offset = parts[3]
+            .parse::<u32>()
+            .ok()
+            .filter(|_| parts[3].bytes().all(|ch| ch.is_ascii_digit()))
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| ShogiError::InvalidSfen("invalid move number".into()))?;
 
         let mut pos = Position::empty();
 
@@ -349,7 +353,7 @@ impl Position {
         // --- Compute hash ---
         pos.hash = pos.compute_hash();
 
-        Ok(pos)
+        Ok((pos, ply_offset))
     }
 }
 

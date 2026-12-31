@@ -197,23 +197,24 @@ class HistoricalLibrary:
         ]
 
     def _get_candidates(self, *, before_epoch: int | None) -> list[OpponentEntry]:
-        """Active Dynamic weights can change between selection and evaluation."""
-        entries = [
-            e for e in self.store.list_all_entries()
-            if (before_epoch is None or e.created_epoch < before_epoch)
-            and not (e.status == EntryStatus.ACTIVE and e.role == Role.DYNAMIC)
-        ]
+        """Select one original, never-trained-in-place learner snapshot per epoch."""
+        milestones: dict[int, OpponentEntry] = {}
+        for entry in self.store.list_all_entries():  # Ascending creation epoch.
+            if before_epoch is not None and entry.created_epoch >= before_epoch:
+                break
+            # Clones inherit the source epoch even after Dynamic training and
+            # promotion to Frontier. Retirement doesn't recover the old weights.
+            if entry.parent_entry_id is not None or entry.role == Role.DYNAMIC or entry.update_count:
+                continue
 
-        # Sort: prefer retired/archived (stable) over active.
-        # All entries are OpponentEntry instances from list_all_entries() and
-        # always have a .status attribute — no getattr guard needed.
-        def stability_key(e: OpponentEntry) -> int:
-            if e.status in (EntryStatus.RETIRED, EntryStatus.ARCHIVED):
-                return 0
-            return 1
-
-        entries.sort(key=lambda e: (stability_key(e), e.created_epoch))
-        return entries
+            # Repeated saves at one learner boundary represent one milestone.
+            # Prefer an archived/retired copy, then the earliest original ID.
+            previous = milestones.get(entry.created_epoch)
+            if previous is None or (entry.status == EntryStatus.ACTIVE, entry.id) < (
+                previous.status == EntryStatus.ACTIVE, previous.id
+            ):
+                milestones[entry.created_epoch] = entry
+        return list(milestones.values())
 
     @staticmethod
     def _snap_to_nearest(

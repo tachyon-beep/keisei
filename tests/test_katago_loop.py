@@ -556,16 +556,15 @@ class TestDDPDBInit:
             _loop = KataGoTrainingLoop(config, vecenv=mock_env, dist_ctx=ctx)
             mock_init.assert_not_called()
 
-    def test_main_rank_calls_db_init(self):
-        """Main rank should call init_db normally."""
+    def test_main_rank_initializes_training_state(self, tmp_path):
+        from keisei.db import read_training_state
+
         ctx = DistributedContext(rank=0, local_rank=0, world_size=1, is_distributed=False)
-        config = _make_config()
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        with patch("keisei.training.katago_loop.init_db") as mock_init, \
-             patch("keisei.training.katago_loop.read_training_state", return_value=None), \
-             patch("keisei.training.katago_loop.write_training_state"):
-            _loop = KataGoTrainingLoop(config, vecenv=mock_env, dist_ctx=ctx)
-            mock_init.assert_called_once()
+        config = _make_config(tmp_path)
+        KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv(), dist_ctx=ctx)
+        state = read_training_state(config.display.db_path)
+        assert state is not None
+        assert state["display_name"] == config.model.display_name
 
 
 # ---------------------------------------------------------------------------

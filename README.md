@@ -260,6 +260,9 @@ uv run keisei-prepare-sl --sources games/ --output data/sl --max-ply 500
 The engine replays each game to generate observations, legal move targets,
 mover-relative outcomes and material scores. Regenerate old placeholder shards
 from their original game records; they cannot be used for pretraining.
+For partial SFEN games, the starting move number contributes to every
+move-count feature. Rebuild and regenerate previously prepared partial games
+to pick up the correction; earlier repetition history cannot be inferred.
 
 ### League and exhibition tournaments
 
@@ -269,8 +272,9 @@ from their original game records; they cannot be used for pretraining.
 
 Use **League** to follow automatic rated rounds, worker availability, queued
 pairings and historical benchmarks. The five-minute rate counts rated games
-completed across all workers, including results from earlier rounds. Sidecar
-rounds start with three active players.
+completed across all workers since the latest start, including results from
+earlier rounds. Switching to in-process tournaments on resume shows the last
+completed in-process round instead. Sidecar rounds start with three active players.
 
 For single-GPU league training, `keisei-league.toml` reserves the GPU for the
 learner. `run.sh` launches six CPU workers with separate logs. Adjust
@@ -301,8 +305,10 @@ alongside the truncation count: a move-limit stop is not a Shogi draw.
 
 League seat changes keep the learner's Adam state and entropy schedule. Both
 in-process and sidecar tournaments start pairings from fresh positions. The
-sidecar queues historical comparisons against frozen snapshots separately from
-ordinary league games.
+sidecar plays historical benchmarks in epoch order so a later benchmark can
+use the earlier learner's final rating. Each benchmark selects distinct,
+earlier learner snapshots, not trained opponents or their clones. Ordinary
+league games can still run in parallel.
 
 On the Training dashboard, compare W/D/L cross-entropy and accuracy with
 calibration error and label coverage. Coverage counts positions in completed

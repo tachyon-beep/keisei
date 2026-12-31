@@ -14,11 +14,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from keisei.config import ConcurrencyConfig, MatchSchedulerConfig
+from keisei.config import ConcurrencyConfig, GauntletConfig, HistoricalLibraryConfig, MatchSchedulerConfig, RoleEloConfig
 from keisei.db import init_db
+from keisei.db.gauntlet import read_gauntlet_history
 from keisei.training.concurrent_matches import ConcurrentMatchPool
+from keisei.training.historical_gauntlet import HistoricalGauntlet
+from keisei.training.historical_library import HistoricalLibrary
 from keisei.training.match_scheduler import MatchScheduler
+from keisei.training.model_registry import build_model
 from keisei.training.opponent_store import OpponentEntry, OpponentStore, Role, compute_elo_update
+from keisei.training.role_elo import RoleEloTracker
 from keisei.training.tournament import LeagueTournament, majority_wins_result
 
 pytestmark = pytest.mark.integration
@@ -105,6 +110,28 @@ def store(tournament_db: str, league_dir: str) -> OpponentStore:
     s = OpponentStore(tournament_db, league_dir)
     yield s
     s.close()
+
+
+def test_in_process_gauntlet_replaces_current_display_slot_with_earlier_snapshot(store):
+    pytest.importorskip("shogi_gym", reason="Requires the compiled Rust engine")
+    params = {"num_blocks": 1, "channels": 2, "se_reduction": 1, "global_pool_channels": 2}
+    earlier = store.add_entry(build_model("se_resnet", params), "se_resnet", params, epoch=5, role=Role.RECENT_FIXED)
+    learner = store.add_entry(build_model("se_resnet", params), "se_resnet", params, epoch=10, role=Role.RECENT_FIXED)
+    library = HistoricalLibrary(store, HistoricalLibraryConfig(slots=1))
+    library.refresh(10)
+    assert library.get_slots()[0].entry_id == learner.id
+    tournament = _make_tournament(
+        store, learner_entry_id=learner.id, historical_library=library,
+        gauntlet=HistoricalGauntlet(
+            store, RoleEloTracker(store, RoleEloConfig()),
+            GauntletConfig(interval_epochs=10, games_per_matchup=2), num_envs=2, max_ply=1,
+        ),
+    )
+
+    tournament._run_gauntlet_if_due(10, vecenv=None)
+
+    (result,) = read_gauntlet_history(store.db_path)["results"]
+    assert (result["epoch"], result["entry_id"], result["historical_entry_id"]) == (10, learner.id, earlier.id)
 
 
 # ===========================================================================

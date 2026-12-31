@@ -163,6 +163,55 @@ def test_invalid_critic_batch_fails_before_forward_or_optimizer_step(invalid):
     assert model.forward_sizes == []
 
 
+def _subgroup_metrics_worker(rank: int, init_path: str) -> None:
+    torch.set_num_threads(1)
+    timeout = timedelta(seconds=30)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_path}", rank=rank, world_size=3, timeout=timeout,
+    )
+    try:
+        # Both learners update at once, so a world reduction mixes their data
+        # rather than leaving a rank waiting for a collective.
+        pair = dist.new_group([0, 1], timeout=timeout)
+        solo = dist.new_group([2], timeout=timeout)
+        group = pair if rank < 2 else solo
+        torch.manual_seed(42)
+        for distributed in (False, True):
+            model = StateValueModel()
+            with torch.no_grad():
+                model.score.weight.zero_()
+                model.score.bias.zero_()
+            wrapped = DistributedDataParallel(model, process_group=group) if distributed else None
+            ppo = KataGoPPOAlgorithm(
+                KataGoPPOParams(epochs_per_batch=1, batch_size=2), model, forward_model=wrapped,
+            )
+            # Every rank has returns [0, 1]. Only rank 0 has residuals [0, 1]
+            # instead of [0, 0], and only rank 0 has correct W/D/L predictions.
+            buffer = _buffer(ppo, category=0 if rank == 0 else 2)
+            data = buffer.flatten()
+            if rank != 0:
+                data["values"].copy_(data["rewards"])
+            data["score_targets"].fill_(rank / 2)
+            metrics = ppo.update(buffer, torch.zeros(2))
+
+            if distributed and rank < 2:
+                assert metrics["score_loss"] == pytest.approx(0.125)
+                assert metrics["explained_variance"] == pytest.approx(0.25)
+                assert metrics["value_accuracy"] == pytest.approx(0.5)
+                assert metrics["value_ece"] == pytest.approx(0.5 - 1 / 3)
+            else:
+                assert metrics["score_loss"] == pytest.approx((rank / 2) ** 2)
+                assert metrics["explained_variance"] == float(rank != 0)
+                assert metrics["value_accuracy"] == float(rank == 0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.integration
+def test_ppo_diagnostics_follow_the_ddp_subgroup_or_stay_local(tmp_path):
+    mp.spawn(_subgroup_metrics_worker, args=(str(tmp_path / "init"),), nprocs=3, join=True)
+
+
 def _distributed_outcome_worker(rank, init_path, result_dir, invalid_batch):
     torch.set_num_threads(1)
     dist.init_process_group(

@@ -29,6 +29,23 @@ def test_bad_record_raises_value_error(start, moves, outcome, error):
         replay_game(start, moves, outcome)
 
 
+def test_partial_sfen_matches_startpos_observations_from_first_replayed_move():
+    after_7g7f = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2"
+    moves = ["3c3d", "2g2f", "8c8d"]
+    full = replay_game("startpos", ["7g7f", *moves], "draw", max_ply=500)
+    partial = replay_game(after_7g7f, moves, "draw", max_ply=500)
+
+    np.testing.assert_array_equal(partial.observations, full.observations[1:])
+    np.testing.assert_allclose(partial.observations[:, 43, 0, 0], [0.002, 0.004, 0.006])
+
+
+def test_max_sfen_move_number_clamps_without_wrapping_or_inventing_history():
+    sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 4294967295"
+    game = replay_game(sfen, CYCLE * 2, "draw", max_ply=500)
+    np.testing.assert_array_equal(game.observations[:, 43], 1.0)
+    np.testing.assert_array_equal(game.observations[::4, 44:46, 0, 0], [[0, 0], [1, 0]])
+
+
 def test_repetition_features_survive_training_ply_cutoff_until_real_ending():
     game = replay_game("startpos", CYCLE * 3, "draw", max_ply=2)
     assert game.observations.shape == (12, 50, 9, 9)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,6 +91,46 @@ def test_resume_preserves_pool_and_learner_identity(config: AppConfig):
     assert resumed._learner_entry_id == learner_id
     assert read_training_state(loop.db_path)["learner_entry_id"] == learner_id
     assert next(resumed.model.parameters()).flatten()[0].item() == 2.0
+
+
+def test_resume_reports_the_current_tournament_mode_not_old_worker_data(config: AppConfig):
+    from keisei.db import read_tournament_stats, write_tournament_stats
+    from keisei.db.tournament_queue import enqueue_pairings, write_worker_heartbeat
+    from keisei.training.concurrent_matches import RoundStats
+
+    sidecar = dataclasses.replace(config.league, tournament_enabled=True, tournament_mode="sidecar")
+    worker_config = dataclasses.replace(config, league=sidecar)
+    loop = _loop(worker_config)
+    db = loop.db_path
+    assert read_tournament_stats(db)["sidecar"]["online_workers"] == 0
+    first = loop._learner_entry_id
+    loop._rotate_seat(49)
+    checkpoint = _save_legacy_checkpoint(loop, epoch=50)
+    enqueue_pairings(db, round_id=1, epoch=50, pairings=[(first, loop._learner_entry_id, 4)])
+    write_worker_heartbeat(db, worker_id="worker-5", pid=42, device="cpu")
+    batch = RoundStats(total_games=4, round_duration_s=10)
+    write_tournament_stats(db, batch, mode="sidecar")
+    assert read_tournament_stats(db)["sidecar"]["pending"] == 1
+
+    local = dataclasses.replace(sidecar, tournament_mode="in_process")
+    resumed = _loop(dataclasses.replace(config, league=local))
+    assert resumed.epoch == 50 and read_training_state(db)["checkpoint_path"] == str(checkpoint)
+    assert read_tournament_stats(db) is None
+    write_tournament_stats(db, RoundStats(total_games=10, round_duration_s=60))
+    write_tournament_stats(db, batch, mode="sidecar")  # late worker must not overwrite this round
+    stats = read_tournament_stats(db)
+    assert "sidecar" not in stats and stats["games_per_min"] == 10
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO league_results (epoch, entry_a_id, entry_b_id, match_type, num_games, wins_a, wins_b, draws) "
+            "VALUES (50, ?, ?, 'train', 10, 5, 5, 0)", (first, loop._learner_entry_id),
+        )
+    _loop(worker_config)
+    stats = read_tournament_stats(db)
+    assert stats["sidecar"]["pending"] == 1
+    assert stats["sidecar"]["games_last_5m"] == 0
+    _loop(dataclasses.replace(config, league=None))
+    assert read_tournament_stats(db) is None
 
 
 def test_sl_bootstrap_contains_restored_weights(config: AppConfig):

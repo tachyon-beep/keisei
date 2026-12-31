@@ -7,9 +7,15 @@ database in WAL mode.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from keisei.db._connection import _begin_claim, _connect
@@ -317,28 +323,88 @@ def get_active_queue_depth(db_path: str) -> int:
         conn.close()
 
 
+def _worker_alive(pid: int | None, last_seen: str) -> bool:
+    """A slow game or delayed heartbeat is not evidence of a dead local worker."""
+    if pid is None or pid <= 0:
+        return False
+    if sys.platform == "linux":
+        # A recycled PID (notably after reboot) or an unreaped zombie also
+        # passes kill(0). /proc stat fields 3 and 22 follow the parenthesized
+        # command, which can itself contain spaces and parentheses.
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        except (FileNotFoundError, PermissionError):
+            pass  # procfs may be hidden; check the PID below.
+        else:
+            boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+            started = boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+            # Heartbeats are stored at whole-second precision.
+            return fields[0] != b"Z" and int(started) <= datetime.fromisoformat(last_seen).timestamp()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@contextmanager
+def _recovery_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
+    with closing(_connect(db_path)) as conn, conn:
+        # Standalone workers can restart against a pre-gauntlet DB before
+        # the trainer has called init_db. Only install additive queue DDL.
+        conn.executescript(DDL)
+        # No other worker may register, claim or finish between the liveness
+        # check and the updates to both queues.
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
+def _requeue_interrupted(conn: sqlite3.Connection, worker_id: str | None = None) -> int:
+    owners = conn.execute(
+        "SELECT owner.worker_id, h.pid, h.last_seen FROM ("
+        "SELECT worker_id FROM tournament_pairing_queue WHERE status = 'playing' "
+        "UNION SELECT worker_id FROM tournament_gauntlet_queue WHERE status = 'playing'"
+        ") AS owner LEFT JOIN tournament_worker_heartbeat h USING (worker_id) "
+        "WHERE ? IS NULL OR owner.worker_id = ?",
+        (worker_id, worker_id),
+    )
+    interrupted = [r["worker_id"] for r in owners if not _worker_alive(r["pid"], r["last_seen"])]
+    if not interrupted:
+        return 0
+    placeholders = ",".join("?" for _ in interrupted)
+    count = 0
+    for table in ("tournament_pairing_queue", "tournament_gauntlet_queue"):
+        count += conn.execute(
+            f"UPDATE {table} SET status = 'pending', worker_id = NULL, claimed_at = NULL "
+            f"WHERE status = 'playing' AND worker_id IN ({placeholders})",
+            interrupted,
+        ).rowcount
+    return count
+
+
 def reset_stale_playing(
     db_path: str, *, worker_id: str | None = None,
 ) -> int:
     """Requeue interrupted pairings and gauntlets, optionally for just one worker."""
-    conn = _connect(db_path)
-    try:
-        # Standalone workers can restart against a pre-gauntlet DB before
-        # the trainer has called init_db. Only install additive queue DDL.
-        conn.executescript(DDL)
-        with conn:
-            count = 0
-            for table in ("tournament_pairing_queue", "tournament_gauntlet_queue"):
-                cur = conn.execute(
-                    f"UPDATE {table} "
-                    "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
-                    "WHERE status = 'playing' AND (? IS NULL OR worker_id = ?)",
-                    (worker_id, worker_id),
-                )
-                count += cur.rowcount
-            return count
-    finally:
-        conn.close()
+    with _recovery_transaction(db_path) as conn:
+        return _requeue_interrupted(conn, worker_id)
+
+
+def register_worker(db_path: str, *, worker_id: str, pid: int, device: str) -> int:
+    """Recover all abandoned work before publishing this worker's first heartbeat."""
+    with _recovery_transaction(db_path) as conn:
+        previous = conn.execute(
+            "SELECT pid, last_seen FROM tournament_worker_heartbeat WHERE worker_id = ?",
+            (worker_id,),
+        ).fetchone()
+        if previous and previous["pid"] != pid and _worker_alive(previous["pid"], previous["last_seen"]):
+            raise RuntimeError(f"Tournament worker {worker_id} is already running (pid {previous['pid']})")
+        # A smaller pool may never start a replacement with the old owner's ID.
+        count = _requeue_interrupted(conn)
+        _upsert_heartbeat(conn, worker_id, pid, device, 0)
+        return count
 
 
 # ── Historical gauntlets ─────────────────────────────────────────────
@@ -375,12 +441,19 @@ def enqueue_gauntlet(
 def claim_next_gauntlet(db_path: str, *, worker_id: str) -> ClaimedGauntlet | None:
     """Claim a whole benchmark, never subject to round-robin staleness or depth.
 
-    After a worker restart, only replay slots whose result and Elo update
-    did not commit. The live historical library may already have moved on.
+    An earlier learner may be a later benchmark's anchor, so only one
+    benchmark may update historical Elo at a time. After a restart, only
+    replay slots whose result and Elo update did not commit.
     """
     conn = _connect(db_path)
     try:
         with conn:
+            # Avoid reserving the writer on every idle poll behind a long
+            # benchmark. Recheck under the reservation to close the race.
+            if conn.execute(
+                "SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing' LIMIT 1"
+            ).fetchone() is not None:
+                return None
             if not _begin_claim(conn, "tournament_gauntlet_queue"):
                 return None
             row = conn.execute(
@@ -388,6 +461,7 @@ def claim_next_gauntlet(db_path: str, *, worker_id: str) -> ClaimedGauntlet | No
                 "SET status = 'playing', worker_id = ?, claimed_at = ? "
                 "WHERE epoch = (SELECT epoch FROM tournament_gauntlet_queue "
                 "WHERE status = 'pending' ORDER BY epoch LIMIT 1) "
+                "AND NOT EXISTS (SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing') "
                 "RETURNING epoch, learner_entry_id, games_per_matchup",
                 (worker_id, _now_iso()),
             ).fetchone()
@@ -438,27 +512,28 @@ def finish_gauntlet(
 # ── Worker heartbeat ─────────────────────────────────────────────────
 
 
+def _upsert_heartbeat(
+    conn: sqlite3.Connection, worker_id: str, pid: int, device: str, pairings_done: int,
+) -> None:
+    conn.execute(
+        "INSERT INTO tournament_worker_heartbeat "
+        "(worker_id, pid, device, last_seen, pairings_done) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(worker_id) DO UPDATE SET "
+        "pid = excluded.pid, device = excluded.device, "
+        "last_seen = excluded.last_seen, "
+        "pairings_done = excluded.pairings_done",
+        (worker_id, pid, device, _now_iso(), pairings_done),
+    )
+
+
 def write_worker_heartbeat(
     db_path: str, *,
     worker_id: str, pid: int, device: str, pairings_done: int = 0,
 ) -> None:
     """Upsert a worker heartbeat row. Sets last_seen to now."""
-    now = _now_iso()
-    conn = _connect(db_path)
-    try:
-        with conn:
-            conn.execute(
-                "INSERT INTO tournament_worker_heartbeat "
-                "(worker_id, pid, device, last_seen, pairings_done) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(worker_id) DO UPDATE SET "
-                "pid = excluded.pid, device = excluded.device, "
-                "last_seen = excluded.last_seen, "
-                "pairings_done = excluded.pairings_done",
-                (worker_id, pid, device, now, pairings_done),
-            )
-    finally:
-        conn.close()
+    with closing(_connect(db_path)) as conn, conn:
+        _upsert_heartbeat(conn, worker_id, pid, device, pairings_done)
 
 
 def get_worker_health(

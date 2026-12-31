@@ -29,6 +29,7 @@ from keisei.db import (
     write_game_snapshots,
     write_training_state,
 )
+from keisei.db.tournament import start_tournament_run
 from keisei.training.algorithm_registry import validate_algorithm_params
 from keisei.training.checkpoint import load_checkpoint, save_checkpoint
 from keisei.training.concurrent_matches import ConcurrentMatchPool
@@ -652,6 +653,10 @@ class KataGoTrainingLoop:
         # startup admits randomly initialized weights even when resuming SL/RL.
         self._check_resume()
 
+        tournament_mode = config.league.tournament_mode if config.league and config.league.tournament_enabled else None
+        if self.dist_ctx.is_main:
+            start_tournament_run(self.db_path, mode=tournament_mode)
+
         if config.league is not None:
             league_dir = str(Path(config.training.checkpoint_dir) / "league")
             self.store = OpponentStore(self.db_path, league_dir)
@@ -693,9 +698,7 @@ class KataGoTrainingLoop:
 
             # Tournament setup: either in-process thread (legacy) or sidecar
             # dispatcher that enqueues pairings for external worker processes.
-            tournament_mode = getattr(config.league, "tournament_mode", "in_process")
-
-            if config.league.tournament_enabled and self.dist_ctx.is_main:
+            if tournament_mode is not None and self.dist_ctx.is_main:
                 if tournament_mode == "in_process":
                     tournament_device = (
                         config.league.tournament_device
@@ -1736,6 +1739,7 @@ class KataGoTrainingLoop:
                     **losses,
                     "epoch": epoch_i, "step": self.global_step,
                     "value_loss": losses["value_loss"] if "value_accuracy" in losses else None,
+                    "score_loss": losses["score_loss"] if self.value_adapter.lambda_score else None,
                     "value_label_coverage": labelled / (labelled + discarded) if labelled + discarded else None,
                     "entropy_coeff": self.ppo.current_entropy_coeff,
                     "episodes_completed": ended,
@@ -1756,10 +1760,11 @@ class KataGoTrainingLoop:
                     logger.exception("Failed to write epoch summary for epoch %d — continuing", epoch_i)
 
                 logger.info(
-                    "Epoch %d | step %d | policy=%.4f WDL=%s score=%.4f entropy=%.4f labels=%d discarded=%d",
+                    "Epoch %d | step %d | policy=%.4f WDL=%s score=%s entropy=%.4f labels=%d discarded=%d",
                     epoch_i, self.global_step, losses["policy_loss"],
                     f"{losses['value_loss']:.4f}" if metrics["value_loss"] is not None else "n/a",
-                    losses["score_loss"], losses["entropy"], labelled, discarded,
+                    f"{losses['score_loss']:.4f}" if metrics["score_loss"] is not None else "n/a",
+                    losses["entropy"], labelled, discarded,
                 )
 
                 # Per-epoch timing breakdown — diagnose which phase is growing.

@@ -114,7 +114,7 @@
     const m = $latestMetrics
     if (m) {
       if (m.policy_loss != null) s.push(['Policy loss', m.policy_loss.toFixed(4)])
-      if (m.value_loss != null) s.push([m.score_loss == null ? 'Value loss' : 'W/D/L loss', m.value_loss.toFixed(4)])
+      if (m.value_loss != null) s.push([m.value_accuracy == null ? 'Value loss' : 'W/D/L loss', m.value_loss.toFixed(4)])
       if (m.score_loss != null) s.push(['Material loss', m.score_loss.toFixed(4)])
       if (m.entropy != null) s.push(['Entropy', m.entropy.toFixed(4)])
       if (m.value_accuracy != null) s.push(['Value accuracy', (m.value_accuracy * 100).toFixed(1) + '%'])
