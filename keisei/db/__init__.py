@@ -1,18 +1,17 @@
 """SQLite database layer — schema, migrations, read/write helpers.
 
-This is a per-entity package: each table family lives in its own submodule
-(``metrics``, ``snapshots``, ``training_state``, ``league``, ``head_to_head``,
-``historical``, ``gauntlet``, ``tournament``, ``game_features``, ``style_profiles``,
-``showcase``, ``tournament_queue``).  Each submodule contributes a ``DDL`` constant
-and the read/write helpers for its tables.  ``init_db`` concatenates the DDL
-blocks in their original order and runs them as a single ``executescript``;
-the migration registry stays in :mod:`keisei.db._migrations`.
+League tables are initialized together, with migrations registered in
+:mod:`keisei.db._migrations`. Disposable dashboard samples have an independent
+WAL and schema in :mod:`keisei.db.telemetry`.
 
 The public read/write API is re-exported from this package, so every existing
 ``from keisei.db import …`` site keeps working.
 """
 
 from __future__ import annotations
+
+import re
+from contextlib import closing
 
 from keisei.db import (
     _migrations,
@@ -23,11 +22,11 @@ from keisei.db import (
     league,
     metrics,
     showcase,
-    snapshots,
     style_profiles,
     tournament,
     tournament_queue,
     training_state,
+    writer,
 )
 from keisei.db._connection import _connect
 from keisei.db.game_features import (
@@ -48,6 +47,7 @@ from keisei.db.style_profiles import (
     write_style_profile,
     write_style_profiles,
 )
+from keisei.db.telemetry import connect_telemetry, telemetry_path
 from keisei.db.tournament import read_tournament_stats, write_tournament_stats
 from keisei.db.training_state import (
     read_training_state,
@@ -58,7 +58,7 @@ from keisei.db.training_state import (
     write_training_state,
 )
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # The pairing queue must exist before the round accounting triggers.
 _SCHEMA_VERSION_DDL = (
@@ -66,7 +66,6 @@ _SCHEMA_VERSION_DDL = (
 )
 _DDL_MODULES = (
     metrics,
-    snapshots,
     training_state,
     league,
     head_to_head,
@@ -77,32 +76,30 @@ _DDL_MODULES = (
     game_features,
     showcase,
     style_profiles,
+    writer,
 )
+_DDL = _SCHEMA_VERSION_DDL + "".join(module.DDL for module in _DDL_MODULES)
+# Even an INSERT OR IGNORE seed takes a writer reservation. Detect missing
+# additive DDL without running those seeds on every worker or dashboard start.
+_SCHEMA_OBJECTS = frozenset(re.findall(r"CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)", _DDL))
 
 
 def init_db(db_path: str) -> None:
-    """Create tables if they don't exist. Idempotent."""
-    # WAL/busy/autocheckpoint PRAGMAs are set inside _connect; no need to
-    # re-issue them here.
-    conn = _connect(db_path)
-    try:
-        conn.executescript(
-            _SCHEMA_VERSION_DDL + "".join(m.DDL for m in _DDL_MODULES)
-        )
-        row = conn.execute("SELECT version FROM schema_version").fetchone()
-        if row is None:
-            # No version row: either a truly fresh DB or a pre-versioning DB.
-            # Treat as version 0 so all migrations run (they're idempotent).
-            db_version = 0
-        else:
-            db_version = row[0]
-
+    """Bootstrap both stores, serializing startup with other publishers."""
+    # Migrations may own transactions themselves, so serialize across the
+    # entire version check, schema install, migration chain and version bump.
+    with writer.publication_lock(db_path), closing(_connect(db_path)) as conn:
+        objects = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        row = conn.execute("SELECT version FROM schema_version").fetchone() if "schema_version" in objects else None
+        db_version = row[0] if row else 0
         if db_version > SCHEMA_VERSION:
             raise RuntimeError(
                 f"Database schema version {db_version} is newer than "
                 f"expected version {SCHEMA_VERSION}. "
                 f"Upgrade the application or delete the database."
             )
+        if db_version < SCHEMA_VERSION or not _SCHEMA_OBJECTS.issubset(objects):
+            conn.executescript(_DDL)
         if db_version < SCHEMA_VERSION:
             _migrations.apply_migrations(conn, db_version, SCHEMA_VERSION)
             if row is None:
@@ -113,9 +110,9 @@ def init_db(db_path: str) -> None:
                 conn.execute(
                     "UPDATE schema_version SET version = ?", (SCHEMA_VERSION,)
                 )
-        conn.commit()
-    finally:
-        conn.close()
+            conn.commit()
+        league_id = conn.execute("SELECT league_id FROM league_writer_receipt WHERE id = 1").fetchone()[0]
+        connect_telemetry(db_path, league_id=league_id).close()
 
 
 def wal_checkpoint(db_path: str) -> tuple[int, int, int]:
@@ -140,6 +137,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "_connect",
     "init_db",
+    "telemetry_path",
     "wal_checkpoint",
     "write_metrics",
     "read_metrics_since",

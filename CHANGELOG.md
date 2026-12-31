@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Sidecar tournaments and training now share an automatically managed league writer. The durable `.writer.db` inbox resumes unfinished writes on restart; keep it with the league database. Live boards, move histories and display heartbeats use a separate, disposable `.telemetry.db` so dashboard updates no longer compete with ratings.
 - **League tournaments** can run across multiple CPU workers, with a combined five-minute game rate, worker availability, queue depth and round progress. Watch match supports unrated three-player tournaments with standings and replays.
 - **Training dashboard** keeps the evaluation bar and move log next to the board, with a compact piece guide alongside on wide screens.
 - Reduced GPU memory pressure across repeated PPO updates by reusing the training stream for rollout transfers.

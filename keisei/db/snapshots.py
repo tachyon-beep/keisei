@@ -4,27 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_write, _connect
-
-DDL = """
-CREATE TABLE IF NOT EXISTS game_snapshots (
-    game_id           INTEGER PRIMARY KEY,
-    board_json        TEXT NOT NULL,
-    hands_json        TEXT NOT NULL,
-    current_player    TEXT NOT NULL,
-    ply               INTEGER NOT NULL,
-    is_over           INTEGER NOT NULL,
-    result            TEXT NOT NULL,
-    sfen              TEXT NOT NULL,
-    in_check          INTEGER NOT NULL,
-    move_history_json TEXT NOT NULL,
-    value_estimate    REAL NOT NULL DEFAULT 0.0,
-    game_type         TEXT NOT NULL DEFAULT 'live',
-    demo_slot         INTEGER,
-    opponent_id       INTEGER REFERENCES league_entries(id),
-    updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-"""
+from keisei.db._connection import _begin_write
+from keisei.db.telemetry import connect_telemetry
 
 
 def write_game_snapshots(db_path: str, snapshots: list[dict[str, Any]]) -> None:
@@ -40,7 +21,7 @@ def write_game_snapshots(db_path: str, snapshots: list[dict[str, Any]]) -> None:
         )
         for snap in snapshots
     ]
-    conn = _connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
+    conn = connect_telemetry(db_path)
     try:
         _begin_write(conn, "write_game_snapshots")
         conn.executemany(
@@ -57,10 +38,9 @@ def write_game_snapshots(db_path: str, snapshots: list[dict[str, Any]]) -> None:
 
 
 def read_game_snapshots(db_path: str) -> list[dict[str, Any]]:
-    conn = _connect(db_path)
+    conn = connect_telemetry(db_path)
     try:
-        rows = conn.execute("SELECT * FROM game_snapshots ORDER BY game_id").fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in conn.execute("SELECT * FROM game_snapshots ORDER BY game_id")]
     finally:
         conn.close()
 
@@ -76,22 +56,19 @@ def read_game_snapshots_since(
 
     Returns (rows, max_updated_at, max_game_id_at_that_timestamp).
     """
-    conn = _connect(db_path)
+    conn = connect_telemetry(db_path)
     try:
         rows = conn.execute(
             "SELECT * FROM game_snapshots "
             "WHERE updated_at > ? OR (updated_at = ? AND game_id > ?) "
             "ORDER BY updated_at, game_id",
             (since_ts, since_ts, since_game_id),
-        ).fetchall()
-        max_ts = since_ts
-        max_gid = since_game_id
-        if rows:
-            max_ts = max(dict(r)["updated_at"] for r in rows)
-            # Find the highest game_id at the max timestamp for the next cursor
-            max_gid = max(
-                dict(r)["game_id"] for r in rows if dict(r)["updated_at"] == max_ts
-            )
-        return [dict(row) for row in rows], max_ts, max_gid
+        )
+        snapshots = [dict(row) for row in rows]
+        if not snapshots:
+            return snapshots, since_ts, since_game_id
+        # The sort order already puts the highest composite cursor last.
+        last = snapshots[-1]
+        return snapshots, last["updated_at"], last["game_id"]
     finally:
         conn.close()

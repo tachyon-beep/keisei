@@ -12,6 +12,7 @@ from keisei.db import (
     read_game_snapshots,
     read_game_snapshots_since,
     read_training_state,
+    telemetry_path,
     update_heartbeat,
     write_game_snapshots,
 )
@@ -77,7 +78,7 @@ def _make_snapshot(game_id: int) -> dict[str, object]:
 
 def _set_updated_at(db_path: str, game_id: int, ts: str) -> None:
     """Directly set the updated_at timestamp for a game snapshot."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(telemetry_path(db_path))
     conn.execute(
         "UPDATE game_snapshots SET updated_at = ? WHERE game_id = ?",
         (ts, game_id),

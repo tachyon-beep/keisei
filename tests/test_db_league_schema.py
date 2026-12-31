@@ -11,6 +11,7 @@ from keisei.db import (
     read_elo_history,
     read_metrics_since,
     read_training_state,
+    telemetry_path,
     update_heartbeat,
     update_training_progress,
     write_metrics,
@@ -59,7 +60,7 @@ class TestSchemaV2:
     def test_game_snapshots_has_new_columns(self, tmp_path):
         db_path = str(tmp_path / "fresh.db")
         init_db(db_path)
-        cols = _get_table_columns(db_path, "game_snapshots")
+        cols = _get_table_columns(telemetry_path(db_path), "game_snapshots")
         assert "game_type" in cols
         assert "demo_slot" in cols
 
@@ -113,7 +114,7 @@ class TestSchemaV2:
     def test_game_snapshots_has_opponent_id(self, tmp_path):
         db_path = str(tmp_path / "test.db")
         init_db(db_path)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(telemetry_path(db_path))
         cols = [r[1] for r in conn.execute("PRAGMA table_info(game_snapshots)").fetchall()]
         conn.close()
         assert "opponent_id" in cols

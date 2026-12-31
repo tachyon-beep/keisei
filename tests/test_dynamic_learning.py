@@ -392,7 +392,7 @@ def test_retirement_immediately_before_publication_blocks_checkpoint_write(leagu
     assert store.get_entry(a.id).update_count == 0
 
 
-def test_sidecar_cli_forwards_dynamic_config_and_learner_learning_rate():
+def test_sidecar_cli_forwards_dynamic_config_and_learner_learning_rate(tmp_path):
     from keisei.config import LeagueConfig
     from keisei.training.tournament_runner import main
     dynamic = DynamicConfig(update_every_matches=7, max_updates_per_minute=3)
@@ -403,8 +403,8 @@ def test_sidecar_cli_forwards_dynamic_config_and_learner_learning_rate():
     with patch('keisei.training.tournament_runner.load_config', return_value=config), \
          patch('keisei.training.tournament_runner.signal.signal'), \
          patch('keisei.training.tournament_runner.TournamentWorker') as worker:
-        assert main(['--config', 'unused.toml', '--db-path', 'unused.db',
-                     '--league-dir', 'unused', '--worker-id', 'worker-test', '--device', 'cpu']) == 0
+        assert main(['--config', 'unused.toml', '--db-path', str(tmp_path / 'league.db'),
+                     '--league-dir', str(tmp_path / 'league'), '--worker-id', 'worker-test', '--device', 'cpu']) == 0
     arguments = worker.call_args.kwargs
     assert arguments['dynamic_config'] is dynamic
     assert arguments['dynamic_config'].update_every_matches == 7

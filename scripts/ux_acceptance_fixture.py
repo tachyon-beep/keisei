@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 # Support direct script execution as well as python -m, resolving this checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,7 +27,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # ruff: noqa: E402
 from shogi_gym import SpectatorEnv
 
-from keisei.db import init_db, write_game_snapshots, write_metrics, write_training_state
+from keisei.db import (
+    init_db,
+    telemetry_path,
+    write_game_snapshots,
+    write_metrics,
+    write_tournament_stats,
+    write_training_state,
+)
 from keisei.db.showcase import create_showcase_game, mark_game_completed, queue_match, write_heartbeat, write_showcase_move
 from keisei.db.training_state import update_heartbeat
 from keisei.server.app import create_app
@@ -154,10 +162,10 @@ def seed():
                 "INSERT INTO head_to_head(entry_a_id,entry_b_id,wins_a,wins_b,draws,games,last_epoch) VALUES(?,?,?,?,?,?,?)",
                 (a, b, 7, 3, 2, 12, 51),
             )
-        conn.execute(
-            "INSERT INTO tournament_stats(id,round_duration_s,pairings_requested,pairings_completed,"
-            "total_games,total_plies,active_slots,games_per_min) VALUES(1,20,19,19,228,6000,32,684)"
-        )
+    write_tournament_stats(db, SimpleNamespace(
+        round_duration_s=20, pairings_requested=19, pairings_completed=19,
+        total_games=228, total_plies=6000, active_slots=32,
+    ))
     write_training_state(
         db,
         {
@@ -290,7 +298,8 @@ def load_fixture_metadata(db):
 def mutate(db, action):
     directory = Path(db).parent
     metadata = load_fixture_metadata(db)
-    with sqlite3.connect(db) as conn:
+    live = action in {"complete-lane", "replace-lane", "remove-lane", "zero-lanes", "sidecar-off"}
+    with sqlite3.connect(telemetry_path(db) if live else db) as conn:
         if action == "complete-lane":
             conn.execute(
                 "UPDATE game_snapshots SET is_over=1,result='draw',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE game_id=0"

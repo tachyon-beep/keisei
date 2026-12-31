@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, WriterBusy, _begin_claim, _begin_write, _connect
+from keisei.db._connection import WriterBusy, _begin_claim, _begin_write, _connect
+from keisei.db.telemetry import connect_telemetry
 
 DDL = """
 CREATE TABLE IF NOT EXISTS showcase_queue (
@@ -73,12 +74,6 @@ CREATE TABLE IF NOT EXISTS showcase_moves (
     UNIQUE(game_id, ply)
 );
 CREATE INDEX IF NOT EXISTS idx_showcase_moves_game_ply ON showcase_moves(game_id, ply);
-
-CREATE TABLE IF NOT EXISTS showcase_heartbeat (
-    id              INTEGER PRIMARY KEY CHECK (id = 1),
-    last_heartbeat  TEXT NOT NULL,
-    runner_pid      INTEGER
-);
 """
 
 _INSERT_MATCH = (
@@ -425,7 +420,7 @@ def mark_game_abandoned(db_path: str, game_id: int, reason: str) -> None:
 
 
 def write_heartbeat(db_path: str, pid: int) -> None:
-    conn = _connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
+    conn = connect_telemetry(db_path)
     try:
         with conn:
             _begin_write(conn, "showcase heartbeat")
@@ -442,7 +437,7 @@ def write_heartbeat(db_path: str, pid: int) -> None:
 
 
 def read_heartbeat(db_path: str) -> dict[str, Any] | None:
-    conn = _connect(db_path)
+    conn = connect_telemetry(db_path)
     try:
         row = conn.execute("SELECT * FROM showcase_heartbeat WHERE id = 1").fetchone()
         return dict(row) if row else None
@@ -456,7 +451,7 @@ def cleanup_orphaned_games(db_path: str, stale_after_s: float = 60.0) -> int:
     try:
         _begin_write(conn, "showcase recovery", attempts=3)
         now = _now_iso()
-        hb = conn.execute("SELECT last_heartbeat, runner_pid FROM showcase_heartbeat WHERE id = 1").fetchone()
+        hb = read_heartbeat(db_path)
         if hb:
             try:
                 last_hb = datetime.fromisoformat(hb["last_heartbeat"].replace("Z", "+00:00"))

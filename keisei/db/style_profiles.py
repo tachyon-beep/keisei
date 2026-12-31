@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 from typing import Any
 
 from keisei.db._connection import _begin_write, _connect
+from keisei.db.writer import submit, writer_active
 
 DDL = """
 CREATE TABLE IF NOT EXISTS style_profiles (
@@ -48,27 +50,34 @@ def write_style_profiles(db_path: str, profiles: list[dict[str, Any]]) -> None:
         )
         for profile in profiles
     ]
+    if writer_active(db_path):
+        submit(db_path, "trainer.profiles", {"rows": rows})
+        return
     with closing(_connect(db_path)) as conn, conn:
         _begin_write(conn, "write_style_profiles")
-        conn.executemany(
-            """INSERT INTO style_profiles
-               (checkpoint_id, recomputed_at, profile_status, games_sampled,
-                raw_metrics_json, percentile_json, primary_style,
-                secondary_traits, commentary_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-               ON CONFLICT(checkpoint_id) DO UPDATE SET
-                 recomputed_at    = excluded.recomputed_at,
-                 profile_status   = excluded.profile_status,
-                 games_sampled    = excluded.games_sampled,
-                 raw_metrics_json = excluded.raw_metrics_json,
-                 percentile_json  = excluded.percentile_json,
-                 primary_style    = excluded.primary_style,
-                 secondary_traits = excluded.secondary_traits,
-                 commentary_json  = excluded.commentary_json,
-                 updated_at       = excluded.updated_at""",
-            rows,
-        )
+        upsert_profiles(conn, rows)
+
+
+def upsert_profiles(conn: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
+    conn.executemany(
+        """INSERT INTO style_profiles
+           (checkpoint_id, recomputed_at, profile_status, games_sampled,
+            raw_metrics_json, percentile_json, primary_style,
+            secondary_traits, commentary_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+           ON CONFLICT(checkpoint_id) DO UPDATE SET
+             recomputed_at    = excluded.recomputed_at,
+             profile_status   = excluded.profile_status,
+             games_sampled    = excluded.games_sampled,
+             raw_metrics_json = excluded.raw_metrics_json,
+             percentile_json  = excluded.percentile_json,
+             primary_style    = excluded.primary_style,
+             secondary_traits = excluded.secondary_traits,
+             commentary_json  = excluded.commentary_json,
+             updated_at       = excluded.updated_at""",
+        rows,
+    )
 
 
 def read_style_profiles(db_path: str) -> list[dict[str, Any]]:

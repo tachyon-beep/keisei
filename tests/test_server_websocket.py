@@ -11,6 +11,7 @@ import pytest
 
 from keisei.db import (
     init_db,
+    telemetry_path,
     update_heartbeat,
     update_training_progress,
     write_game_snapshots,
@@ -62,9 +63,9 @@ class TestTrainingAlive:
         """If heartbeat_at is older than HEARTBEAT_STALE_S, training is stale."""
         # Write a very old heartbeat by manipulating the DB directly
         import sqlite3
-        conn = sqlite3.connect(server_db)
+        conn = sqlite3.connect(telemetry_path(server_db))
         conn.execute(
-            "UPDATE training_state SET heartbeat_at = '2020-01-01T00:00:00Z' WHERE id = 1"
+            "UPDATE training_heartbeat SET heartbeat_at = '2020-01-01T00:00:00Z' WHERE id = 1"
         )
         conn.commit()
         conn.close()
@@ -79,9 +80,9 @@ class TestTrainingAlive:
     def test_empty_heartbeat_string(self, server_db: str) -> None:
         """heartbeat_at = '' → not alive."""
         import sqlite3
-        conn = sqlite3.connect(server_db)
+        conn = sqlite3.connect(telemetry_path(server_db))
         conn.execute(
-            "UPDATE training_state SET heartbeat_at = '' WHERE id = 1"
+            "UPDATE training_heartbeat SET heartbeat_at = '' WHERE id = 1"
         )
         conn.commit()
         conn.close()
@@ -90,9 +91,9 @@ class TestTrainingAlive:
     def test_malformed_heartbeat(self, server_db: str) -> None:
         """Unparseable heartbeat_at → not alive (exception caught)."""
         import sqlite3
-        conn = sqlite3.connect(server_db)
+        conn = sqlite3.connect(telemetry_path(server_db))
         conn.execute(
-            "UPDATE training_state SET heartbeat_at = 'not-a-date' WHERE id = 1"
+            "UPDATE training_heartbeat SET heartbeat_at = 'not-a-date' WHERE id = 1"
         )
         conn.commit()
         conn.close()

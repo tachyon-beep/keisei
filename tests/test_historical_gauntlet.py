@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -9,8 +10,11 @@ import torch
 
 from keisei.config import GauntletConfig, RoleEloConfig
 from keisei.db import init_db
+from keisei.db.tournament_queue import claim_next_gauntlet, enqueue_gauntlet
+from keisei.db.writer import writer_session
 from keisei.training.historical_gauntlet import HistoricalGauntlet
 from keisei.training.historical_library import HistoricalSlot
+from keisei.training.league_results import HistoricalResult, record_historical_result
 from keisei.training.match_utils import MatchOutcome
 from keisei.training.opponent_store import EloColumn, OpponentStore, Role
 from keisei.training.role_elo import RoleEloTracker
@@ -123,6 +127,35 @@ class TestRunGauntlet:
 
 
 class TestRecordResult:
+    def test_writer_rates_only_owned_scheduled_slot_once(self, gauntlet_setup):
+        _, store, _ = gauntlet_setup
+        model = torch.nn.Linear(1, 1)
+        learner = store.add_entry(model, "resnet", {}, epoch=100)
+        anchor = store.add_entry(model, "resnet", {}, epoch=50)
+        other = store.add_entry(model, "resnet", {}, epoch=30)
+        store.upsert_historical_slot(0, 50, anchor.id, 50, "log_spaced")
+        with store.transaction(immediate=True):
+            enqueue_gauntlet(store._conn, epoch=100, learner_entry_id=learner.id, games_per_matchup=16, num_slots=1)
+        assert claim_next_gauntlet(store.db_path, worker_id="current") is not None
+        result = HistoricalResult(
+            epoch=100, learner_id=learner.id, slot_index=0, historical_id=anchor.id,
+            wins=16, losses=0, draws=0, worker_id="current",
+        )
+        tracker = RoleEloTracker(store, RoleEloConfig(historical_k=10.0))
+        with writer_session(store.db_path):
+            assert not record_historical_result(tracker, replace(result, worker_id="previous"))
+            assert not record_historical_result(tracker, replace(result, historical_id=other.id))
+            assert not record_historical_result(tracker, replace(result, wins=15))
+            assert record_historical_result(tracker, result)
+            assert record_historical_result(tracker, result)
+            assert not record_historical_result(tracker, replace(result, wins=0, losses=16))
+        rows = store._conn.execute(
+            "SELECT historical_entry_id, wins, elo_before, elo_after FROM gauntlet_results"
+        ).fetchall()
+        assert [tuple(r) for r in rows] == [(anchor.id, 16, 1000.0, 1005.0)]
+        assert store.get_entry(learner.id).elo_historical == 1005.0
+        assert store.get_entry(anchor.id).elo_historical == 1000.0
+
     def test_records_to_db(self, gauntlet_setup):
         """Verify record_gauntlet_result writes to the DB."""
         _, store, _ = gauntlet_setup

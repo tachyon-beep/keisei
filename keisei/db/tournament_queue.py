@@ -1,8 +1,7 @@
 """Tournament pairing queue + worker heartbeat tables — concurrent-worker scheduling.
 
-All operations use atomic SQL patterns (conditional UPDATE, BEGIN IMMEDIATE)
-to guarantee correctness under concurrent workers sharing the same SQLite
-database in WAL mode.
+Queue mutations run in the league writer's transaction or, for standalone
+library callers, a local transaction. Idle workers only read the queue.
 """
 
 from __future__ import annotations
@@ -11,14 +10,15 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_claim, _begin_write, _connect
+from keisei.db import writer
+from keisei.db._connection import _begin_claim, _begin_write, _connect
+from keisei.db.telemetry import WORKER_HEARTBEAT_DDL, connect_telemetry
 
 DDL = """
 CREATE TABLE IF NOT EXISTS tournament_pairing_queue (
@@ -61,15 +61,7 @@ CREATE TABLE IF NOT EXISTS tournament_gauntlet_slots (
     selection_mode      TEXT NOT NULL,
     PRIMARY KEY (epoch, slot_index)
 );
-
-CREATE TABLE IF NOT EXISTS tournament_worker_heartbeat (
-    worker_id      TEXT PRIMARY KEY,
-    pid            INTEGER NOT NULL,
-    device         TEXT NOT NULL,
-    last_seen      TEXT NOT NULL,
-    pairings_done  INTEGER NOT NULL DEFAULT 0
-);
-"""
+""" + WORKER_HEARTBEAT_DDL
 
 
 @dataclass(frozen=True)
@@ -105,6 +97,48 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_RECOVERY_OPERATIONS = ("queue.register_worker", "queue.reset_stale_playing")
+
+
+def _queue_write(db_path: str, operation: str, **payload: Any) -> Any:
+    if writer.writer_active(db_path):
+        if operation in _RECOVERY_OPERATIONS:
+            # A worker can submit a result *behind* this sweep, then die before
+            # it runs. Only owners already dead before enqueue are safe to
+            # recover: their final submissions are necessarily ahead of us.
+            with closing(_connect(db_path)) as conn:
+                payload["dead_before_enqueue"] = {
+                    row["worker_id"]: row["pid"]
+                    for row in conn.execute("SELECT worker_id, pid, last_seen FROM tournament_worker_heartbeat")
+                    if not _worker_alive(row["pid"], row["last_seen"])
+                }
+        return writer.submit(db_path, operation, payload)
+    with closing(_connect(db_path)) as conn, conn:
+        attempts = 3 if operation in _RECOVERY_OPERATIONS or operation == "queue.enqueue_pairings" else 1
+        _begin_write(conn, operation, attempts=attempts)
+        return apply_queue_job(conn, operation, payload)
+
+
+def _queue_claim(db_path: str, operation: str, **payload: Any) -> Any:
+    """Avoid both the writer reservation and a durable request on an idle poll."""
+    table: Literal["tournament_pairing_queue", "tournament_gauntlet_queue"] = (
+        "tournament_gauntlet_queue" if operation == "queue.claim_next_gauntlet" else "tournament_pairing_queue"
+    )
+    with closing(_connect(db_path)) as conn, conn:
+        if table == "tournament_gauntlet_queue" and conn.execute(
+            "SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing' LIMIT 1"
+        ).fetchone() is not None:
+            return None
+        if not writer.writer_active(db_path):
+            if not _begin_claim(conn, table):
+                return None
+            return apply_queue_job(conn, operation, payload)
+        # This is only a hint: the writer reselects under BEGIN IMMEDIATE.
+        if conn.execute(f"SELECT 1 FROM {table} WHERE status = 'pending' LIMIT 1").fetchone() is None:
+            return None
+    return writer.submit(db_path, operation, payload)
+
+
 # ── Pairing queue ────────────────────────────────────────────────────
 
 
@@ -124,74 +158,35 @@ def enqueue_pairings(
     """
     if not pairings:
         return
+    _queue_write(
+        db_path, "queue.enqueue_pairings", round_id=round_id, epoch=epoch,
+        pairings=pairings, priorities=priorities,
+    )
+
+
+def _enqueue_pairings(
+    conn: sqlite3.Connection, *, round_id: int, epoch: int,
+    pairings: list[tuple[int, int, int]], priorities: list[float] | None = None,
+) -> None:
     if priorities is not None and len(priorities) != len(pairings):
         raise ValueError("priorities length must match pairings length")
-    conn = _connect(db_path)
-    try:
-        with conn:
-            _begin_write(conn, "enqueue pairings", attempts=3)
-            conn.executemany(
-                "INSERT INTO tournament_pairing_queue "
-                "(round_id, entry_a_id, entry_b_id, games_target, "
-                "priority, enqueued_epoch, status) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
-                [
-                    (
-                        round_id, a, b, gt,
-                        (priorities[i] if priorities is not None else 0.0),
-                        epoch,
-                    )
-                    for i, (a, b, gt) in enumerate(pairings)
-                ],
-            )
-    finally:
-        conn.close()
+    conn.executemany(
+        "INSERT INTO tournament_pairing_queue "
+        "(round_id, entry_a_id, entry_b_id, games_target, priority, enqueued_epoch, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+        (
+            (round_id, a, b, games, priorities[i] if priorities is not None else 0.0, epoch)
+            for i, (a, b, games) in enumerate(pairings)
+        ),
+    )
 
 
 def claim_next_pairing(
     db_path: str, *, worker_id: str,
 ) -> ClaimedPairing | None:
-    """Atomically claim the highest-priority pending pairing.
-
-    Uses BEGIN IMMEDIATE to serialize the SELECT + UPDATE against other
-    workers under WAL. Returns None if no pending pairings remain.
-    """
-    conn = _connect(db_path)
-    try:
-        if not _begin_claim(conn, "tournament_pairing_queue"):
-            return None
-        try:
-            row = conn.execute(
-                "SELECT id FROM tournament_pairing_queue "
-                "WHERE status = 'pending' "
-                "ORDER BY priority DESC, id ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return None
-            now = _now_iso()
-            conn.execute(
-                "UPDATE tournament_pairing_queue "
-                "SET status = 'playing', worker_id = ?, claimed_at = ? "
-                "WHERE id = ? AND status = 'pending'",
-                (worker_id, now, row["id"]),
-            )
-            full = conn.execute(
-                "SELECT * FROM tournament_pairing_queue WHERE id = ?",
-                (row["id"],),
-            ).fetchone()
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        return ClaimedPairing(
-            id=full["id"], round_id=full["round_id"],
-            entry_a_id=full["entry_a_id"], entry_b_id=full["entry_b_id"],
-            games_target=full["games_target"], worker_id=full["worker_id"],
-            status=full["status"], enqueued_epoch=full["enqueued_epoch"],
-        )
-    finally:
-        conn.close()
+    """Atomically claim the highest-priority pending pairing, if any."""
+    row = _queue_claim(db_path, "queue.claim_next_pairing", worker_id=worker_id)
+    return ClaimedPairing(**row) if row is not None else None
 
 
 def claim_next_pairings_batch(
@@ -214,60 +209,48 @@ def claim_next_pairings_batch(
         raise ValueError(f"limit must be >= 0, got {limit}")
     if limit == 0:
         return []
-    stale_cutoff_enqueued = current_epoch - max_staleness_epochs
-    conn = _connect(db_path)
-    try:
-        if not _begin_claim(conn, "tournament_pairing_queue"):
-            return []
-        try:
-            now = _now_iso()
-            # Expire stale pending rows first so they never appear in the
-            # selection set below.  Condition: age > max_staleness_epochs,
-            # i.e. enqueued_epoch < current_epoch - max_staleness_epochs.
-            conn.execute(
-                "UPDATE tournament_pairing_queue "
-                "SET status = 'expired', completed_at = ? "
-                "WHERE status = 'pending' AND enqueued_epoch < ?",
-                (now, stale_cutoff_enqueued),
-            )
-            rows = conn.execute(
-                "SELECT id FROM tournament_pairing_queue "
-                "WHERE status = 'pending' "
-                "ORDER BY priority DESC, id ASC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            if not rows:
-                conn.execute("COMMIT")
-                return []
-            ids = [r["id"] for r in rows]
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"UPDATE tournament_pairing_queue "
-                f"SET status = 'playing', worker_id = ?, claimed_at = ? "
-                f"WHERE id IN ({placeholders}) AND status = 'pending'",
-                (worker_id, now, *ids),
-            )
-            full_rows = conn.execute(
-                f"SELECT * FROM tournament_pairing_queue "
-                f"WHERE id IN ({placeholders})",
-                ids,
-            ).fetchall()
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        row_by_id = {r["id"]: r for r in full_rows}
-        return [
-            ClaimedPairing(
-                id=row["id"], round_id=row["round_id"],
-                entry_a_id=row["entry_a_id"], entry_b_id=row["entry_b_id"],
-                games_target=row["games_target"], worker_id=row["worker_id"],
-                status=row["status"], enqueued_epoch=row["enqueued_epoch"],
-            )
-            for row in (row_by_id[i] for i in ids)
-        ]
-    finally:
-        conn.close()
+    rows = _queue_claim(
+        db_path, "queue.claim_next_pairings_batch", worker_id=worker_id, limit=limit,
+        current_epoch=current_epoch, max_staleness_epochs=max_staleness_epochs,
+    )
+    return [ClaimedPairing(**row) for row in rows] if rows else []
+
+
+def _claim_pairings(
+    conn: sqlite3.Connection, worker_id: str, limit: int, stale_cutoff: int | None = None,
+) -> list[dict[str, Any]]:
+    now = _now_iso()
+    if stale_cutoff is not None:
+        conn.execute(
+            "UPDATE tournament_pairing_queue SET status = 'expired', completed_at = ? "
+            "WHERE status = 'pending' AND enqueued_epoch < ?",
+            (now, stale_cutoff),
+        )
+    # The reservation protects this order through the UPDATEs; RETURNING
+    # alone would not preserve priority order.
+    claims = [
+        dict(row, worker_id=worker_id, status="playing")
+        for row in conn.execute(
+            "SELECT id, round_id, entry_a_id, entry_b_id, games_target, enqueued_epoch "
+            "FROM tournament_pairing_queue WHERE status = 'pending' "
+            "ORDER BY priority DESC, id ASC LIMIT ?",
+            (limit,),
+        )
+    ]
+    if claims:
+        conn.executemany(
+            "UPDATE tournament_pairing_queue SET status = 'playing', worker_id = ?, claimed_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            ((worker_id, now, claim["id"]) for claim in claims),
+        )
+    return claims
+
+
+_OWNED_PAIRING = (
+    "WHERE id = :id AND status = 'playing' AND worker_id = :worker_id "
+    "AND round_id = :round_id AND enqueued_epoch = :enqueued_epoch "
+    "AND entry_a_id = :entry_a_id AND entry_b_id = :entry_b_id AND games_target = :games_target"
+)
 
 
 def complete_claim(
@@ -275,9 +258,8 @@ def complete_claim(
 ) -> bool:
     """Finish only the caller's still-playing pairing, inside its result transaction."""
     return conn.execute(
-        "UPDATE tournament_pairing_queue SET status = ?, completed_at = ? "
-        "WHERE id = ? AND status = 'playing' AND worker_id = ?",
-        (status, _now_iso(), claim.id, claim.worker_id),
+        "UPDATE tournament_pairing_queue SET status = :status, completed_at = :completed_at " + _OWNED_PAIRING,
+        {**vars(claim), "status": status, "completed_at": _now_iso()},
     ).rowcount == 1
 
 
@@ -285,36 +267,34 @@ def release_pairings(
     db_path: str, claims: list[ClaimedPairing], *, status: Literal["pending", "failed"],
 ) -> None:
     """Return unrated work or report a simulation failure without touching a new owner."""
-    with closing(_connect(db_path)) as conn, conn:
-        _begin_write(conn, "release tournament pairings")
-        if status == "pending":
-            conn.executemany(
-                "UPDATE tournament_pairing_queue SET status = 'pending', worker_id = NULL, claimed_at = NULL "
-                "WHERE id = ? AND status = 'playing' AND worker_id = ?",
-                ((claim.id, claim.worker_id) for claim in claims),
-            )
-        else:
-            for claim in claims:
-                complete_claim(conn, claim, status="failed")
+    if claims:
+        _queue_write(db_path, "queue.release_pairings", claims=[vars(c) for c in claims], status=status)
+
+
+def _release_pairings(
+    conn: sqlite3.Connection, *, claims: list[dict[str, Any]], status: Literal["pending", "failed"],
+) -> None:
+    if status == "pending":
+        conn.executemany(
+            "UPDATE tournament_pairing_queue SET status = 'pending', worker_id = NULL, claimed_at = NULL "
+            + _OWNED_PAIRING,
+            claims,
+        )
+    elif status == "failed":
+        now = _now_iso()
+        conn.executemany(
+            "UPDATE tournament_pairing_queue SET status = 'failed', completed_at = :completed_at " + _OWNED_PAIRING,
+            ({**claim, "completed_at": now} for claim in claims),
+        )
+    else:
+        raise ValueError(f"invalid status: {status!r}")
 
 
 def mark_pairing_done(
     db_path: str, pairing_id: int, *, status: str = "done",
 ) -> None:
     """Mark a pairing as 'done', 'failed', or 'expired'. Sets completed_at."""
-    if status not in ("done", "failed", "expired"):
-        raise ValueError(f"invalid status: {status!r}")
-    now = _now_iso()
-    conn = _connect(db_path)
-    try:
-        with conn:
-            conn.execute(
-                "UPDATE tournament_pairing_queue "
-                "SET status = ?, completed_at = ? WHERE id = ?",
-                (status, now, pairing_id),
-            )
-    finally:
-        conn.close()
+    _queue_write(db_path, "queue.mark_pairing_done", pairing_id=pairing_id, status=status)
 
 
 def get_round_status(db_path: str, round_id: int) -> dict[str, int]:
@@ -370,19 +350,9 @@ def _worker_alive(pid: int | None, last_seen: str) -> bool:
     return True
 
 
-@contextmanager
-def _recovery_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
-    with closing(_connect(db_path)) as conn, conn:
-        # Standalone workers can restart against a pre-gauntlet DB before
-        # the trainer has called init_db. Only install additive queue DDL.
-        conn.executescript(DDL)
-        # No other worker may register, claim or finish between the liveness
-        # check and the updates to both queues.
-        _begin_write(conn, "tournament worker recovery", attempts=3)
-        yield conn
-
-
-def _requeue_interrupted(conn: sqlite3.Connection, worker_id: str | None = None) -> int:
+def _requeue_interrupted(
+    conn: sqlite3.Connection, worker_id: str | None = None, *, dead_before_enqueue: dict[str, int] | None = None,
+) -> int:
     owners = conn.execute(
         "SELECT owner.worker_id, h.pid, h.last_seen FROM ("
         "SELECT worker_id FROM tournament_pairing_queue WHERE status = 'playing' "
@@ -391,7 +361,11 @@ def _requeue_interrupted(conn: sqlite3.Connection, worker_id: str | None = None)
         "WHERE ? IS NULL OR owner.worker_id = ?",
         (worker_id, worker_id),
     )
-    interrupted = [r["worker_id"] for r in owners if not _worker_alive(r["pid"], r["last_seen"])]
+    interrupted = [
+        r["worker_id"] for r in owners
+        if (dead_before_enqueue is None or dead_before_enqueue.get(r["worker_id"]) == r["pid"])
+        and not _worker_alive(r["pid"], r["last_seen"])
+    ]
     if not interrupted:
         return 0
     placeholders = ",".join("?" for _ in interrupted)
@@ -409,23 +383,30 @@ def reset_stale_playing(
     db_path: str, *, worker_id: str | None = None,
 ) -> int:
     """Requeue interrupted pairings and gauntlets, optionally for just one worker."""
-    with _recovery_transaction(db_path) as conn:
-        return _requeue_interrupted(conn, worker_id)
+    return int(_queue_write(db_path, "queue.reset_stale_playing", worker_id=worker_id))
 
 
 def register_worker(db_path: str, *, worker_id: str, pid: int, device: str) -> int:
-    """Recover all abandoned work before publishing this worker's first heartbeat."""
-    with _recovery_transaction(db_path) as conn:
-        previous = conn.execute(
-            "SELECT pid, last_seen FROM tournament_worker_heartbeat WHERE worker_id = ?",
-            (worker_id,),
-        ).fetchone()
-        if previous and previous["pid"] != pid and _worker_alive(previous["pid"], previous["last_seen"]):
-            raise RuntimeError(f"Tournament worker {worker_id} is already running (pid {previous['pid']})")
-        # A smaller pool may never start a replacement with the old owner's ID.
-        count = _requeue_interrupted(conn)
-        _upsert_heartbeat(conn, worker_id, pid, device, 0)
-        return count
+    """Recover abandoned work and register the client PID as the durable owner."""
+    return int(_queue_write(db_path, "queue.register_worker", worker_id=worker_id, pid=pid, device=device))
+
+
+def _register_worker(
+    conn: sqlite3.Connection, *, worker_id: str, pid: int, device: str, dead_before_enqueue: dict[str, int] | None = None,
+) -> int:
+    previous = conn.execute(
+        "SELECT pid, last_seen FROM tournament_worker_heartbeat WHERE worker_id = ?",
+        (worker_id,),
+    ).fetchone()
+    if previous and previous["pid"] != pid and (
+        (dead_before_enqueue is not None and dead_before_enqueue.get(worker_id) != previous["pid"])
+        or _worker_alive(previous["pid"], previous["last_seen"])
+    ):
+        raise RuntimeError(f"Tournament worker {worker_id} is already running (pid {previous['pid']})")
+    # A smaller pool may never start a replacement with the old owner's ID.
+    count = _requeue_interrupted(conn, dead_before_enqueue=dead_before_enqueue)
+    _upsert_heartbeat(conn, worker_id, pid, device, 0)
+    return count
 
 
 # ── Historical gauntlets ─────────────────────────────────────────────
@@ -466,69 +447,113 @@ def claim_next_gauntlet(db_path: str, *, worker_id: str) -> ClaimedGauntlet | No
     benchmark may update historical Elo at a time. After a restart, only
     replay slots whose result and Elo update did not commit.
     """
-    conn = _connect(db_path)
-    try:
-        with conn:
-            # Avoid reserving the writer on every idle poll behind a long
-            # benchmark. Recheck under the reservation to close the race.
-            if conn.execute(
-                "SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing' LIMIT 1"
-            ).fetchone() is not None:
-                return None
-            if not _begin_claim(conn, "tournament_gauntlet_queue"):
-                return None
-            row = conn.execute(
-                "UPDATE tournament_gauntlet_queue "
-                "SET status = 'playing', worker_id = ?, claimed_at = ? "
-                "WHERE epoch = (SELECT epoch FROM tournament_gauntlet_queue "
-                "WHERE status = 'pending' ORDER BY epoch LIMIT 1) "
-                "AND NOT EXISTS (SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing') "
-                "RETURNING epoch, learner_entry_id, games_per_matchup",
-                (worker_id, _now_iso()),
-            ).fetchone()
-            if row is None:
-                return None
-            slots = conn.execute(
-                "SELECT slot_index, historical_entry_id AS entry_id, "
-                "target_epoch, actual_epoch, selection_mode "
-                "FROM tournament_gauntlet_slots s WHERE epoch = ? AND NOT EXISTS ("
-                "SELECT 1 FROM gauntlet_results r WHERE r.epoch = s.epoch "
-                "AND r.entry_id = ? AND r.historical_slot = s.slot_index) "
-                "ORDER BY slot_index",
-                (row["epoch"], row["learner_entry_id"]),
-            )
-            return ClaimedGauntlet(
-                epoch=row["epoch"], learner_entry_id=row["learner_entry_id"],
-                games_per_matchup=row["games_per_matchup"],
-                slots=[dict(slot) for slot in slots],
-            )
-    finally:
-        conn.close()
+    row = _queue_claim(db_path, "queue.claim_next_gauntlet", worker_id=worker_id)
+    return ClaimedGauntlet(**row) if row is not None else None
+
+
+def _claim_next_gauntlet(conn: sqlite3.Connection, *, worker_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "UPDATE tournament_gauntlet_queue "
+        "SET status = 'playing', worker_id = ?, claimed_at = ? "
+        "WHERE epoch = (SELECT epoch FROM tournament_gauntlet_queue "
+        "WHERE status = 'pending' ORDER BY epoch LIMIT 1) "
+        "AND NOT EXISTS (SELECT 1 FROM tournament_gauntlet_queue WHERE status = 'playing') "
+        "RETURNING epoch, learner_entry_id, games_per_matchup",
+        (worker_id, _now_iso()),
+    ).fetchone()
+    if row is None:
+        return None
+    slots = conn.execute(
+        "SELECT slot_index, historical_entry_id AS entry_id, "
+        "target_epoch, actual_epoch, selection_mode "
+        "FROM tournament_gauntlet_slots s WHERE epoch = ? AND NOT EXISTS ("
+        "SELECT 1 FROM gauntlet_results r WHERE r.epoch = s.epoch "
+        "AND r.entry_id = ? AND r.historical_slot = s.slot_index) "
+        "ORDER BY slot_index",
+        (row["epoch"], row["learner_entry_id"]),
+    )
+    return dict(row, slots=[dict(slot) for slot in slots])
 
 
 def finish_gauntlet(
     db_path: str, *, epoch: int, worker_id: str, status: Literal["pending", "done", "failed"],
 ) -> None:
     """Finish a claim or release it after a graceful interruption."""
-    conn = _connect(db_path)
-    try:
-        with conn:
-            _begin_write(conn, "finish historical benchmark")
-            if status == "pending":
-                conn.execute(
-                    "UPDATE tournament_gauntlet_queue "
-                    "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
-                    "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
-                    (epoch, worker_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE tournament_gauntlet_queue SET status = ?, completed_at = ? "
-                    "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
-                    (status, _now_iso(), epoch, worker_id),
-                )
-    finally:
-        conn.close()
+    _queue_write(db_path, "queue.finish_gauntlet", epoch=epoch, worker_id=worker_id, status=status)
+
+
+def _finish_gauntlet(
+    conn: sqlite3.Connection, *, epoch: int, worker_id: str, status: Literal["pending", "done", "failed"],
+) -> None:
+    if status == "pending":
+        conn.execute(
+            "UPDATE tournament_gauntlet_queue "
+            "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
+            "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
+            (epoch, worker_id),
+        )
+    elif status in ("done", "failed"):
+        conn.execute(
+            "UPDATE tournament_gauntlet_queue SET status = ?, completed_at = ? "
+            "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
+            (status, _now_iso(), epoch, worker_id),
+        )
+    else:
+        raise ValueError(f"invalid status: {status!r}")
+
+
+def apply_queue_job(conn: sqlite3.Connection, operation: str, payload: dict[str, Any]) -> Any:
+    """Execute one queue command inside the caller's writer transaction."""
+    if operation in _RECOVERY_OPERATIONS:
+        # Standalone workers may start against a pre-gauntlet DB. Run the
+        # additive CREATE statements individually: executescript would commit
+        # the caller's transaction before checking and recovering ownership.
+        for statement in DDL.strip().removesuffix(";").split(";"):
+            conn.execute(statement)
+        if operation == "queue.register_worker":
+            return _register_worker(conn, **payload)
+        return _requeue_interrupted(conn, **payload)
+
+    match operation:
+        case "queue.enqueue_pairings":
+            _enqueue_pairings(conn, **payload)
+        case "queue.claim_next_pairing":
+            rows = _claim_pairings(conn, payload["worker_id"], 1)
+            return rows[0] if rows else None
+        case "queue.claim_next_pairings_batch":
+            return _claim_pairings(
+                conn, payload["worker_id"], payload["limit"],
+                payload["current_epoch"] - payload["max_staleness_epochs"],
+            )
+        case "queue.release_pairings":
+            _release_pairings(conn, **payload)
+        case "queue.mark_pairing_done":
+            status = payload["status"]
+            if status not in ("done", "failed", "expired"):
+                raise ValueError(f"invalid status: {status!r}")
+            conn.execute(
+                "UPDATE tournament_pairing_queue SET status = ?, completed_at = ? WHERE id = ?",
+                (status, _now_iso(), payload["pairing_id"]),
+            )
+        case "queue.claim_next_gauntlet":
+            return _claim_next_gauntlet(conn, **payload)
+        case "queue.finish_gauntlet":
+            _finish_gauntlet(conn, **payload)
+        case "queue.claim_dynamic_update":
+            return conn.execute(
+                "UPDATE league_entries SET dynamic_update_worker = :worker_id "
+                "WHERE id = :entry_id AND dynamic_update_worker IS NULL",
+                payload,
+            ).rowcount == 1
+        case "queue.release_dynamic_update":
+            conn.execute(
+                "UPDATE league_entries SET dynamic_update_worker = NULL "
+                "WHERE id = :entry_id AND dynamic_update_worker = :worker_id",
+                payload,
+            )
+        case _:
+            raise ValueError(f"Unknown queue operation: {operation!r}")
+    return None
 
 
 # ── Worker heartbeat ─────────────────────────────────────────────────
@@ -553,8 +578,8 @@ def write_worker_heartbeat(
     db_path: str, *,
     worker_id: str, pid: int, device: str, pairings_done: int = 0,
 ) -> None:
-    """Upsert a worker heartbeat row. Sets last_seen to now."""
-    with closing(_connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)) as conn, conn:
+    """Refresh the display sample only. Ownership is established by register_worker."""
+    with closing(connect_telemetry(db_path)) as conn, conn:
         _begin_write(conn, "tournament heartbeat")
         _upsert_heartbeat(conn, worker_id, pid, device, pairings_done)
 
@@ -563,7 +588,7 @@ def get_worker_health(
     db_path: str, *, stale_after_seconds: int = 60,
 ) -> list[WorkerHealth]:
     """Return workers whose last_seen is newer than now - stale_after_seconds."""
-    conn = _connect(db_path)
+    conn = connect_telemetry(db_path)
     try:
         cutoff = datetime.now(timezone.utc).timestamp() - stale_after_seconds
         rows = conn.execute(
@@ -597,30 +622,11 @@ def claim_dynamic_update(
     Returns True if this worker successfully claimed the slot, False if
     another worker already holds it.
     """
-    conn = _connect(db_path)
-    try:
-        with conn:
-            cur = conn.execute(
-                "UPDATE league_entries SET dynamic_update_worker = ? "
-                "WHERE id = ? AND dynamic_update_worker IS NULL",
-                (worker_id, entry_id),
-            )
-            return cur.rowcount == 1
-    finally:
-        conn.close()
+    return bool(_queue_write(db_path, "queue.claim_dynamic_update", entry_id=entry_id, worker_id=worker_id))
 
 
 def release_dynamic_update(
     db_path: str, *, entry_id: int, worker_id: str,
 ) -> None:
     """Release the Dynamic update claim. No-op if held by a different worker."""
-    conn = _connect(db_path)
-    try:
-        with conn:
-            conn.execute(
-                "UPDATE league_entries SET dynamic_update_worker = NULL "
-                "WHERE id = ? AND dynamic_update_worker = ?",
-                (entry_id, worker_id),
-            )
-    finally:
-        conn.close()
+    _queue_write(db_path, "queue.release_dynamic_update", entry_id=entry_id, worker_id=worker_id)

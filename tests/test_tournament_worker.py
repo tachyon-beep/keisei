@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import torch
 
-from keisei.config import ConcurrencyConfig
+from keisei.config import ConcurrencyConfig, RoleEloConfig
 from keisei.db import _connect, init_db, read_tournament_stats
 from keisei.db.tournament_queue import (
     claim_next_gauntlet,
@@ -24,8 +24,10 @@ from keisei.db.tournament_queue import (
     enqueue_gauntlet,
     enqueue_pairings,
     get_round_status,
-    write_worker_heartbeat,
+    register_worker,
+    release_pairings,
 )
+from keisei.db.writer import writer_session
 from keisei.training.concurrent_matches import MatchResult, RoundStats
 from keisei.training.game_feature_tracker import NO_CAPTURE, GameFeatureTracker
 from keisei.training.opponent_store import OpponentEntry, OpponentStore
@@ -86,6 +88,17 @@ def _seed_entries(db: str, n: int = 3) -> list[int]:
         return ids
     finally:
         conn.close()
+
+
+def _one_ply_features(a: int, b: int) -> GameFeatureTracker:
+    tracker = GameFeatureTracker(1, a, b, epoch=20)
+    tracker.record_step(
+        actions=np.array([0]), captured_piece=np.array([NO_CAPTURE]),
+        termination_reason=np.array([1]), ply_count=np.array([1]),
+        pre_step_players=np.array([0]), terminated=np.array([True]),
+        truncated=np.array([False]), rewards=np.array([1.0]),
+    )
+    return tracker
 
 
 def _set_current_epoch(db: str, epoch: int) -> None:
@@ -237,16 +250,10 @@ class TestBatchedLoop:
                 "BEGIN SELECT RAISE(ABORT, 'result rejected'); END"
             )
             pairings = [(worker.store.get_entry(a), worker.store.get_entry(b)) for _ in claims]
-            results = []
-            for first, second in pairings:
-                tracker = GameFeatureTracker(1, a, b, epoch=20)
-                tracker.record_step(
-                    actions=np.array([0]), captured_piece=np.array([NO_CAPTURE]),
-                    termination_reason=np.array([1]), ply_count=np.array([1]),
-                    pre_step_players=np.array([0]), terminated=np.array([True]),
-                    truncated=np.array([False]), rewards=np.array([1.0]),
-                )
-                results.append(MatchResult(first, second, 1, 0, 0, None, tracker))
+            results = [
+                MatchResult(first, second, 1, 0, 0, None, _one_ply_features(a, b))
+                for first, second in pairings
+            ]
             stats = RoundStats(pairings_requested=3, pairings_completed=3, total_games=3)
             worker._record_results(results, pairings, claims, stats)
             assert [get_round_status(db, r) for r in (5, 6, 7)] == [{"done": 1}, {"failed": 1}, {"done": 1}]
@@ -259,6 +266,46 @@ class TestBatchedLoop:
             assert published is not None
             assert (published["pairings_completed"], published["total_games"]) == (2, 2)
             assert published["sidecar"]["completed_rounds"] == 2
+
+    def test_writer_isolates_partial_features_and_rejects_reassigned_and_replayed_matches(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        for epoch in (5, 6, 7):
+            enqueue_pairings(db, round_id=epoch, epoch=epoch, pairings=[(a, b, 1)])
+        worker = _make_worker(
+            db, league_dir, concurrency, role_elo_config=RoleEloConfig(dynamic_k=40.0), k_factor=8.0,
+        )
+        claims = claim_next_pairings_batch(
+            db, worker_id=worker.worker_id, limit=3, current_epoch=20, max_staleness_epochs=50,
+        )
+        release_pairings(db, [claims[2]], status="pending")
+        replacement = claim_next_pairing(db, worker_id="replacement")
+        assert replacement is not None and replacement.id == claims[2].id
+        with worker.store:
+            conn = worker.store._conn
+            conn.execute(
+                "CREATE TRIGGER reject_white BEFORE INSERT ON game_features "
+                "WHEN NEW.epoch = 5 AND NEW.side = 'white' BEGIN SELECT RAISE(ABORT, 'bad features'); END"
+            )
+            pairings = [(worker.store.get_entry(a), worker.store.get_entry(b)) for _ in claims]
+            results = [
+                MatchResult(first, second, 1, 0, 0, None, _one_ply_features(a, b))
+                for first, second in pairings
+            ]
+            with writer_session(db):
+                stats = RoundStats(pairings_requested=3)
+                worker._record_results(results, pairings, claims, stats)
+                assert (stats.pairings_completed, stats.total_games) == (2, 2)
+                worker._record_results(results, pairings, claims, stats)
+                assert (stats.pairings_completed, stats.total_games) == (0, 0)
+            assert [get_round_status(db, r) for r in (5, 6, 7)] == [{"done": 1}, {"done": 1}, {"playing": 1}]
+            assert [r[0] for r in conn.execute("SELECT epoch FROM game_features ORDER BY id")] == [6, 6]
+            assert [r[0] for r in conn.execute("SELECT epoch FROM league_results ORDER BY id")] == [5, 6]
+            rated = worker.store.get_entry(a)
+            assert rated is not None and rated.games_played == 2
+            assert rated.elo_dynamic == pytest.approx(1037.71, abs=0.01)
+            assert rated.elo_rating == pytest.approx(1007.91, abs=0.01)
 
     def test_claims_batch_and_runs_round_once(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
@@ -742,7 +789,7 @@ class TestLifecycle:
         with closing(_connect(db)) as conn, conn:
             enqueue_gauntlet(conn, epoch=5, learner_entry_id=a, games_per_matchup=4, num_slots=1)
         if pid is not None:
-            write_worker_heartbeat(db, worker_id=owner, pid=pid, device="cpu")
+            register_worker(db, worker_id=owner, pid=pid, device="cpu")
         pairing = claim_next_pairing(db, worker_id=owner)
         benchmark = claim_next_gauntlet(db, worker_id=owner)
         assert pairing is not None and benchmark is not None
@@ -766,13 +813,13 @@ class TestLifecycle:
         enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3), (a, b, 3)])
         with closing(_connect(db)) as conn, conn:
             enqueue_gauntlet(conn, epoch=5, learner_entry_id=a, games_per_matchup=4, num_slots=1)
-        write_worker_heartbeat(db, worker_id="live", pid=os.getpid(), device="cpu")
+        register_worker(db, worker_id="live", pid=os.getpid(), device="cpu")
         assert claim_next_pairing(db, worker_id="live") is not None
         assert claim_next_gauntlet(db, worker_id="live") is not None
         with closing(_connect(db)) as conn, conn:
             for table in ("tournament_pairing_queue", "tournament_gauntlet_queue"):
                 conn.execute(f"UPDATE {table} SET claimed_at = '2000-01-01T00:00:00Z' WHERE status = 'playing'")
-        write_worker_heartbeat(db, worker_id="removed", pid=2**30, device="cpu")
+        register_worker(db, worker_id="removed", pid=2**30, device="cpu")
         lost = claim_next_pairing(db, worker_id="removed")
         assert lost is not None
 

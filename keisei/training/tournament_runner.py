@@ -35,12 +35,12 @@ from keisei.db.tournament_queue import (
     ClaimedPairing,
     claim_next_gauntlet,
     claim_next_pairings_batch,
-    complete_claim,
     finish_gauntlet,
     register_worker,
     release_pairings,
     write_worker_heartbeat,
 )
+from keisei.db.writer import AcknowledgementError
 from keisei.training.concurrent_matches import (
     ConcurrentMatchPool,
     MatchResult,
@@ -49,17 +49,11 @@ from keisei.training.concurrent_matches import (
 from keisei.training.dynamic_trainer import DynamicTrainer
 from keisei.training.historical_gauntlet import HistoricalGauntlet
 from keisei.training.historical_library import HistoricalSlot
+from keisei.training.league_results import record_pairing_batch
 from keisei.training.match_scheduler import is_training_match
 from keisei.training.match_utils import release_models
-from keisei.training.opponent_store import (
-    EntryStatus,
-    OpponentEntry,
-    OpponentStore,
-    Role,
-    compute_elo_update,
-)
+from keisei.training.opponent_store import EntryStatus, OpponentEntry, OpponentStore, Role
 from keisei.training.role_elo import RoleEloTracker
-from keisei.training.tournament import majority_wins_result, publish_match_features
 
 logger = logging.getLogger(__name__)
 
@@ -118,22 +112,22 @@ class TournamentWorker:
         )
 
     def _heartbeat(self) -> None:
-        write_worker_heartbeat(
-            self.db_path, worker_id=self.worker_id,
-            pid=os.getpid(), device=str(self.device),
-            pairings_done=self._pairings_done,
-        )
+        try:
+            write_worker_heartbeat(
+                self.db_path, worker_id=self.worker_id,
+                pid=os.getpid(), device=str(self.device),
+                pairings_done=self._pairings_done,
+            )
+        except WriterBusy:
+            return  # Already logged; the next heartbeat supersedes this one.
+        except sqlite3.Error:
+            logger.exception("Failed to publish tournament heartbeat")
 
     def _heartbeat_loop(self) -> None:
         # CPU batches and historical gauntlets can outlast the stale-worker
         # threshold. Each heartbeat uses its own connection, never the store.
         while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
-            try:
-                self._heartbeat()
-            except WriterBusy:
-                continue  # Already logged; the next heartbeat supersedes this one.
-            except sqlite3.Error:
-                logger.exception("Failed to publish tournament heartbeat")
+            self._heartbeat()
 
     def _startup_sweep(self) -> None:
         n = register_worker(
@@ -164,6 +158,7 @@ class TournamentWorker:
 
         batch_size = BATCH_OVERCLAIM_FACTOR * self.concurrency.parallel_matches
         self._startup_sweep()
+        self._heartbeat()
         heartbeat = threading.Thread(target=self._heartbeat_loop, name="tournament-heartbeat", daemon=True)
         heartbeat.start()
         try:
@@ -206,11 +201,13 @@ class TournamentWorker:
 
     def _play_gauntlet(self, vecenv: Any, claim: ClaimedGauntlet) -> None:
         """Run the dispatched checkpoint and slots, not the current live pool."""
+        if not claim.slots:  # Restart after the final result committed.
+            self._finish_job(lambda: finish_gauntlet(
+                self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status="done",
+            ))
+            return
         status: Literal["pending", "done", "failed"] = "failed"
         try:
-            if not claim.slots:  # Restart after the final result committed.
-                status = "done"
-                return
             learner = self.store.get_entry(claim.learner_entry_id)
             if learner is None or learner.created_epoch != claim.epoch:
                 raise RuntimeError(f"Missing learner checkpoint for gauntlet at epoch {claim.epoch}")
@@ -224,7 +221,8 @@ class TournamentWorker:
                 num_envs=self.concurrency.total_envs, max_ply=self.max_ply,
             )
             played = gauntlet.run_gauntlet(
-                claim.epoch, learner, [HistoricalSlot(**row) for row in claim.slots], vecenv=vecenv,
+                claim.epoch, learner, [HistoricalSlot(**row) for row in claim.slots],
+                vecenv=vecenv, worker_id=self.worker_id,
             )
             if played == len(claim.slots):
                 status = "done"
@@ -235,16 +233,19 @@ class TournamentWorker:
                     "Gauntlet at epoch %d recorded only %d/%d slots",
                     claim.epoch, played, len(claim.slots),
                 )
+        except AcknowledgementError:
+            # Leave the claim for recovery after the writer resolves the job.
+            # A terminal failure here could strand its remaining unrated slots.
+            raise
         except WriterBusy:
             # On reclaim, only the slots without committed history will run.
             status = "pending"
             logger.warning("Returning unfinished benchmark at epoch %d to the queue", claim.epoch)
         except Exception:
             logger.exception("Gauntlet failed at epoch %d", claim.epoch)
-        finally:
-            self._finish_job(lambda: finish_gauntlet(
-                self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status=status,
-            ))
+        self._finish_job(lambda: finish_gauntlet(
+            self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status=status,
+        ))
 
     def _play_batch(
         self, vecenv: Any, batch: list[ClaimedPairing],
@@ -259,6 +260,9 @@ class TournamentWorker:
         missing: list[ClaimedPairing] = []
         pairings: list[tuple[OpponentEntry, OpponentEntry]] = []
         for claim in batch:
+            if claim.worker_id != self.worker_id:
+                logger.warning("Ignoring pairing %d claimed by %s", claim.id, claim.worker_id)
+                continue
             entry_a = self.store.get_entry(claim.entry_a_id)
             entry_b = self.store.get_entry(claim.entry_b_id)
             if entry_a is None or entry_b is None:
@@ -357,17 +361,13 @@ class TournamentWorker:
                 continue
             matched.append((result, claim))
 
-        recorded: list[tuple[MatchResult, int]] = []
+        for claim in unmatched.values():
+            logger.warning("Pairing %d had no result from run_round", claim.id)
         try:
-            # Reserve once for the batch; read each rating after all previous
-            # updates. Neither feature encoding nor model training holds the writer.
-            with self.store.transaction(immediate=True, operation="tournament ratings"):
-                for result, claim in matched:
-                    if self._record_claim(result, claim):
-                        recorded.append((result, claim.enqueued_epoch))
-                for claim in unmatched.values():
-                    logger.warning("Pairing %d had no result from run_round", claim.id)
-                    complete_claim(self.store._conn, claim, status="failed")
+            recorded = record_pairing_batch(
+                self.role_elo_tracker, worker_id=self.worker_id, k_factor=self.k_factor,
+                matched=matched, missing=unmatched.values(),
+            )
         except WriterBusy:
             # BEGIN timed out before any result was applied. Never turn a
             # transient conflict into a permanently failed tournament round.
@@ -383,39 +383,17 @@ class TournamentWorker:
 
         self._pairings_done += len(recorded)
         stats.pairings_completed = len(recorded)
-        stats.total_games = sum(r.a_wins + r.b_wins + r.draws for r, _ in recorded)
+        stats.total_games = sum(r.a_wins + r.b_wins + r.draws for r in recorded)
         logger.info(
             "Batch recorded: %d/%d pairings, %d games (simulation %.1fs)",
             stats.pairings_completed, stats.pairings_requested, stats.total_games, stats.round_duration_s,
         )
-        publish_match_features(self.db_path, recorded)
         try:
             write_tournament_stats(self.db_path, stats, mode="sidecar")
         except sqlite3.Error:
             logger.exception("Failed to publish tournament batch statistics")
-        for result, _ in recorded:
+        for result in recorded:
             self._train_dynamic_entries(result)
-
-    def _record_claim(self, result: MatchResult, claim: ClaimedPairing) -> bool:
-        """Isolate a rejected pairing without undoing its batch neighbors."""
-        conn = self.store._conn
-        conn.execute("SAVEPOINT pairing")
-        try:
-            if not complete_claim(conn, claim):
-                logger.warning("Pairing %d is no longer owned; skipping result", claim.id)
-                return False
-            self._write_match_result(result, claim.enqueued_epoch)
-            return True
-        except Exception:
-            if not conn.in_transaction:  # SQLite rolled back the entire batch.
-                raise
-            conn.execute("ROLLBACK TO pairing")
-            logger.exception("Failed to record pairing %d", claim.id)
-            complete_claim(conn, claim, status="failed")
-            return False
-        finally:
-            if conn.in_transaction:
-                conn.execute("RELEASE pairing")
 
     @staticmethod
     def _is_trainable_match(a: OpponentEntry, b: OpponentEntry) -> bool:
@@ -444,60 +422,6 @@ class TournamentWorker:
                 except Exception:
                     logger.exception("Dynamic sidecar update failed for entry %d", entry.id)
 
-    def _write_match_result(self, result: MatchResult, epoch: int) -> None:
-        entry_a_id = result.entry_a.id
-        entry_b_id = result.entry_b.id
-        # Reserve the SQLite writer before reading ratings. Other sidecars
-        # must see this result's committed ratings before computing theirs.
-        with self.store.transaction(immediate=True):
-            current_a = self.store.get_entry(entry_a_id)
-            current_b = self.store.get_entry(entry_b_id)
-            if current_a is None or current_b is None:
-                raise RuntimeError(
-                    f"Entry disappeared between claim and record "
-                    f"(a={entry_a_id}, b={entry_b_id})",
-                )
-            result_score = majority_wins_result(
-                result.a_wins, result.b_wins, result.draws,
-            )
-            new_a_elo, new_b_elo = compute_elo_update(
-                current_a.elo_rating, current_b.elo_rating,
-                result=result_score, k=self.k_factor,
-            )
-            context = RoleEloTracker.determine_match_context(current_a, current_b)
-            column_a, column_b = self.role_elo_tracker.columns_for_context(current_a, current_b, context)
-            column_b = column_b or column_a
-            self.role_elo_tracker.update_from_result(current_a, current_b, result_score, context)
-            updated_a = self.store.get_entry(entry_a_id)
-            updated_b = self.store.get_entry(entry_b_id)
-            assert updated_a is not None and updated_b is not None
-            self.store.record_result(
-                epoch=epoch,
-                entry_a_id=entry_a_id,
-                entry_b_id=entry_b_id,
-                wins_a=result.a_wins,
-                wins_b=result.b_wins,
-                draws=result.draws,
-                match_type="train" if is_training_match(current_a, current_b) else "calibration",
-                role_a=current_a.role,
-                role_b=current_b.role,
-                elo_before_a=getattr(current_a, column_a.value),
-                elo_after_a=getattr(updated_a, column_a.value),
-                elo_before_b=getattr(current_b, column_b.value),
-                elo_after_b=getattr(updated_b, column_b.value),
-                training_updates_a=current_a.update_count,
-                training_updates_b=current_b.update_count,
-            )
-            self.store.update_elo(entry_a_id, new_a_elo, epoch=epoch)
-            self.store.update_elo(entry_b_id, new_b_elo, epoch=epoch)
-        logger.debug(
-            "  Staged %s vs %s — %dW %dL %dD (Elo: %.0f→%.0f / %.0f→%.0f)",
-            current_a.display_name, current_b.display_name,
-            result.a_wins, result.b_wins, result.draws,
-            current_a.elo_rating, new_a_elo,
-            current_b.elo_rating, new_b_elo,
-        )
-
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Tournament worker sidecar")
@@ -511,6 +435,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from keisei.db import init_db
+    from keisei.db.writer import writer_session
+
     args = _build_arg_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -531,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = args.device or cfg.league.tournament_device or "cuda:1"
 
+    init_db(args.db_path)
     worker = TournamentWorker(
         db_path=args.db_path,
         league_dir=args.league_dir,
@@ -546,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
         learner_lr=float(cfg.training.algorithm_params.get("learning_rate", 2e-4)),
         role_elo_config=cfg.league.elo,
     )
-    worker.run()
+    with worker.store, writer_session(args.db_path):
+        worker.run()
     return 0
 
 

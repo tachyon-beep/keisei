@@ -16,6 +16,7 @@ from keisei.db import (
     read_metrics_since,
     read_tournament_stats,
     read_training_state,
+    telemetry_path,
     update_heartbeat,
     update_training_progress,
     write_game_snapshots,
@@ -45,7 +46,7 @@ def test_init_creates_tables(db: Path) -> None:
     ).fetchall()}
     assert "schema_version" in tables
     assert "metrics" in tables
-    assert "game_snapshots" in tables
+    assert "game_snapshots" not in tables
     assert "training_state" in tables
     conn.close()
 
@@ -451,7 +452,7 @@ class TestTournamentStats:
         assert stats["sidecar"]["online_workers"] == 1
         assert stats["sidecar"]["round"] is None
         assert "games_per_min" not in stats
-        with sqlite3.connect(db) as conn:
+        with sqlite3.connect(telemetry_path(str(db))) as conn:
             conn.execute("UPDATE tournament_worker_heartbeat SET last_seen = '2000-01-01T00:00:00Z'")
         stats = read_tournament_stats(str(db))
         assert stats is not None

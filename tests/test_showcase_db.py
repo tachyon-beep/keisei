@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from keisei.db import SCHEMA_VERSION, _connect, init_db
+from keisei.db import SCHEMA_VERSION, _connect, init_db, telemetry_path
 from keisei.db.showcase import (
     cancel_match,
     claim_next_match,
@@ -73,7 +73,7 @@ class TestShowcaseSchema:
             conn.close()
 
     def test_showcase_heartbeat_table_exists(self, db: str) -> None:
-        conn = _connect(db)
+        conn = _connect(telemetry_path(db))
         try:
             conn.execute("SELECT id, last_heartbeat, runner_pid FROM showcase_heartbeat LIMIT 0")
         finally:
@@ -291,7 +291,7 @@ class TestGameOperations:
 class TestHeartbeat:
     def test_busy_heartbeat_is_superseded_on_next_tick(self, db: str) -> None:
         write_heartbeat(db, pid=1)
-        writer = _connect(db)
+        writer = _connect(telemetry_path(db))
         try:
             writer.execute("BEGIN IMMEDIATE")
             write_heartbeat(db, pid=2)

@@ -59,6 +59,8 @@ class HistoricalGauntlet:
         learner_entry: OpponentEntry,
         historical_slots: list[HistoricalSlot],
         vecenv: Any | None = None,
+        *,
+        worker_id: str | None = None,
     ) -> int:
         """Play non-empty historical slots and return the number recorded.
 
@@ -67,7 +69,11 @@ class HistoricalGauntlet:
             learner_entry: The learner's current league entry.
             historical_slots: List of HistoricalSlot from the library.
             vecenv: Optional pre-created VecEnv (reused from tournament).
+            worker_id: Claim owner for queued benchmarks; omitted for local play.
         """
+        # The result commands share scoring with tournament, which imports this class.
+        from keisei.training.league_results import HistoricalResult, record_historical_result
+
         filled_slots = [
             s for s in historical_slots if s.entry_id is not None and s.entry_id != learner_entry.id
         ]
@@ -169,33 +175,13 @@ class HistoricalGauntlet:
                     )
                     continue
 
-                # A committed result is also the sidecar's restart marker. Never
-                # advance Elo without the corresponding history row, or vice versa.
-                with self.store.transaction(immediate=True, operation="historical benchmark result"):
-                    current_learner = self.store.get_entry(learner_entry.id)
-                    if current_learner is None:
-                        logger.warning(
-                            "Gauntlet slot %d: learner entry %d vanished mid-gauntlet, skipping",
-                            slot.slot_index, learner_entry.id,
-                        )
-                        continue
-                    result_score = (wins + 0.5 * draws) / game_count
-                    self.role_elo_tracker.update_from_result(
-                        current_learner, hist_entry, result_score, "historical",
-                    )
-                    updated_learner = self.store.get_entry(learner_entry.id)
-                    assert updated_learner is not None
-                    self.store.record_gauntlet_result(
-                        epoch=epoch,
-                        entry_id=learner_entry.id,
-                        historical_slot=slot.slot_index,
-                        historical_entry_id=slot.entry_id,
-                        wins=wins,
-                        losses=losses,
-                        draws=draws,
-                        elo_before=current_learner.elo_historical,
-                        elo_after=updated_learner.elo_historical,
-                    )
+                result = HistoricalResult(
+                    epoch=epoch, learner_id=learner_entry.id, slot_index=slot.slot_index,
+                    historical_id=slot.entry_id, wins=wins, losses=losses, draws=draws,
+                    worker_id=worker_id,
+                )
+                if not record_historical_result(self.role_elo_tracker, result):
+                    continue
 
                 slots_played += 1
                 total_games += game_count

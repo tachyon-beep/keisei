@@ -13,7 +13,8 @@ from torch import nn
 
 from keisei.config import ConcurrencyConfig, MatchSchedulerConfig, RoleEloConfig
 from keisei.db import init_db
-from keisei.training.concurrent_matches import MatchResult
+from keisei.db.tournament_queue import claim_next_pairing, enqueue_pairings, get_round_status
+from keisei.training.concurrent_matches import MatchResult, RoundStats
 from keisei.training.match_scheduler import MatchScheduler
 from keisei.training.opponent_store import EloColumn, OpponentStore, Role, compute_elo_update
 from keisei.training.tournament import LeagueTournament
@@ -46,7 +47,17 @@ def workers(tmp_path: Path):
     store.close()
 
 
-def _record(worker, result, epoch, in_process):
+def _claim(worker, result, epoch):
+    enqueue_pairings(
+        worker.db_path, round_id=epoch, epoch=epoch,
+        pairings=[(result.entry_a.id, result.entry_b.id, result.a_wins + result.b_wins + result.draws)],
+    )
+    claim = claim_next_pairing(worker.db_path, worker_id=worker.worker_id)
+    assert claim is not None
+    return claim
+
+
+def _record(worker, result, epoch, in_process, claim=None):
     if in_process:
         tournament = LeagueTournament(
             worker.store, MatchScheduler(MatchSchedulerConfig()), device="cpu",
@@ -57,7 +68,10 @@ def _record(worker, result, epoch, in_process):
             a_wins=result.a_wins, b_wins=result.b_wins, draws=result.draws, rollout=None,
         )
     else:
-        worker._write_match_result(result, epoch)
+        worker._record_results(
+            [result], [(result.entry_a, result.entry_b)], [claim or _claim(worker, result, epoch)],
+            RoundStats(pairings_requested=1),
+        )
 
 
 @pytest.mark.parametrize("in_process", [False, True])
@@ -100,10 +114,14 @@ def test_sidecar_rating_failure_rolls_back_entire_result(workers):
     b = store.add_entry(nn.Linear(1, 1), "test", {}, epoch=1, role=Role.DYNAMIC)
     worker = make_worker()
 
-    with patch.object(worker.store, "update_role_elo", side_effect=RuntimeError("role write failed")):
-        with pytest.raises(RuntimeError, match="role write failed"):
-            worker._write_match_result(MatchResult(a, b, 3, 0, 0, None), epoch=2)
+    store._conn.execute(
+        "CREATE TRIGGER reject_second_rating BEFORE UPDATE OF elo_dynamic ON league_entries "
+        f"WHEN NEW.id = {b.id} BEGIN SELECT RAISE(ABORT, 'role write failed'); END",
+    )
+    _record(worker, MatchResult(a, b, 3, 0, 0, None), 2, in_process=False)
 
+    assert get_round_status(store.db_path, 2) == {"failed": 1}
+    assert store.get_entry(a.id).elo_dynamic == 1000.0
     assert store.get_entry(a.id).elo_rating == 1000.0
     assert store.get_entry(a.id).games_played == 0
     with sqlite3.connect(store.db_path) as conn:
@@ -135,12 +153,15 @@ def test_two_sidecar_stores_compose_updates_for_shared_entries(workers, in_proce
         return entry
 
     result = MatchResult(a, b, 3, 0, 0, None)
+    # Acquire both claims before the first worker reserves the rating writer.
+    claim_a = None if in_process else _claim(first, result, 2)
+    claim_b = None if in_process else _claim(second, result, 3)
     with patch.object(first.store, "get_entry", side_effect=pause_first), patch.object(
         second.store, "get_entry", side_effect=observe_second,
     ), ThreadPoolExecutor(max_workers=2) as pool:
-        task_a = pool.submit(_record, first, result, 2, in_process)
+        task_a = pool.submit(_record, first, result, 2, in_process, claim_a)
         assert first_read.wait(5)
-        task_b = pool.submit(_record, second, result, 3, in_process)
+        task_b = pool.submit(_record, second, result, 3, in_process, claim_b)
         # A correct writer reservation prevents the second rating read until
         # the first transaction commits. Before the fix both read 1000 here.
         second_read.wait(0.5)

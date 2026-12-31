@@ -55,3 +55,8 @@ keisei.db-*
 
 # Persistent process lock for each showcase database
 *.showcase.lock
+*.telemetry.db*
+*.writer.db*
+*.writer.lock
+*.writer.clients
+*.publish.lock

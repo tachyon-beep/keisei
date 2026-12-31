@@ -211,6 +211,19 @@ class TestOpponentStoreBasics:
 
 
 class TestOpponentStoreTransaction:
+    def test_borrowed_store_leaves_nested_elo_and_history_for_writer_rollback(self, store_db, league_dir):
+        with OpponentStore(store_db, str(league_dir)) as owner:
+            entry = owner.add_entry(torch.nn.Linear(1, 1), "resnet", {}, epoch=1)
+            conn = owner._conn
+            conn.execute("BEGIN IMMEDIATE")
+            with OpponentStore.for_writer(store_db, conn) as borrowed:
+                with borrowed.transaction(immediate=True):
+                    borrowed.update_elo(entry.id, 1210.0, epoch=3)
+            assert owner.get_entry(entry.id).elo_rating == 1210.0
+            conn.rollback()
+            assert owner.get_entry(entry.id).elo_rating == entry.elo_rating
+            assert conn.execute("SELECT count(*) FROM elo_history").fetchone()[0] == 0
+
     def test_transaction_commits_on_exit(self, store_db, league_dir):
         store = OpponentStore(store_db, str(league_dir))
         model = torch.nn.Linear(10, 10)

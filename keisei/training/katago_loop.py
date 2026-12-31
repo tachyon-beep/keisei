@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +31,7 @@ from keisei.db import (
 )
 from keisei.db._connection import WriterBusy
 from keisei.db.tournament import start_tournament_run
+from keisei.db.writer import inbox_path, writer_session
 from keisei.training.algorithm_registry import validate_algorithm_params
 from keisei.training.checkpoint import load_checkpoint, save_checkpoint
 from keisei.training.concurrent_matches import ConcurrentMatchPool
@@ -652,11 +653,16 @@ class KataGoTrainingLoop:
         self._loaded_by_role: dict[Role, list[OpponentEntry]] = {}
         self._opponent_results: dict[int, list[int]] | None = None
 
-        # Restore the learner before publishing any league snapshot. Otherwise
-        # startup admits randomly initialized weights even when resuming SL/RL.
-        self._check_resume()
-
         tournament_mode = config.league.tournament_mode if config.league and config.league.tournament_enabled else None
+        # Drain accepted writes before choosing a checkpoint, even when switching
+        # away from sidecars. A constructed loop need not ever be run.
+        use_writer = self.dist_ctx.is_main and (tournament_mode == "sidecar" or inbox_path(self.db_path).exists())
+        with writer_session(self.db_path) if use_writer else nullcontext():
+            self._check_resume()
+            self._initialize_league(tournament_mode)
+
+    def _initialize_league(self, tournament_mode: str | None) -> None:
+        config = self.config
         if self.dist_ctx.is_main:
             start_tournament_run(self.db_path, mode=tournament_mode)
 
@@ -763,7 +769,7 @@ class KataGoTrainingLoop:
         checkpoint_path_str: str | None = None
         learner_entry_id: int | None = None
         if self.dist_ctx.is_main:
-            state = read_training_state(self.db_path)
+            state = read_training_state(self.db_path, live=False)
             if state is not None and state.get("checkpoint_path"):
                 cp = Path(state["checkpoint_path"])
                 if cp.exists():
@@ -870,7 +876,7 @@ class KataGoTrainingLoop:
             return filtered
         return entries_by_role
 
-    def run(self, num_epochs: int, steps_per_epoch: int) -> None:
+    def _publish_total_epochs(self, num_epochs: int) -> None:
         # Store total planned epochs in DB so the dashboard can show progress.
         # Failure here is non-fatal (the dashboard simply won't show a
         # progress denominator) — log and continue rather than crash the run.
@@ -885,7 +891,11 @@ class KataGoTrainingLoop:
                     exc_info=True,
                 )
 
+    def run(self, num_epochs: int, steps_per_epoch: int) -> None:
         with ExitStack() as resources:
+            if self._dispatcher is not None:
+                resources.enter_context(writer_session(self.db_path))
+            self._publish_total_epochs(num_epochs)
             if self._tournament is not None:
                 self._tournament.start()
                 resources.callback(self._tournament.stop)

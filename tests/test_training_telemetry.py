@@ -12,6 +12,7 @@ from keisei.db import (
     read_game_snapshots,
     read_metrics_since,
     read_training_state,
+    telemetry_path,
     update_heartbeat,
     update_training_progress,
     write_epoch_summary,
@@ -32,13 +33,13 @@ def _training_db(db):
 
 
 def test_backlog_keeps_latest_of_each_kind_and_heartbeat_goes_first(db, monkeypatch):
-    with closing(sqlite3.connect(db)) as conn:
+    with closing(sqlite3.connect(telemetry_path(db))) as conn:
         conn.executescript("""
             CREATE TABLE publications (kind TEXT, step INTEGER);
             CREATE TRIGGER published_game AFTER INSERT ON game_snapshots BEGIN
                 INSERT INTO publications VALUES ('snapshot', NEW.ply);
             END;
-            CREATE TRIGGER published_progress AFTER UPDATE ON training_state BEGIN
+            CREATE TRIGGER published_progress AFTER INSERT ON training_heartbeat BEGIN
                 INSERT INTO publications VALUES (NEW.phase, NEW.current_step);
             END;
         """)
@@ -68,7 +69,7 @@ def test_backlog_keeps_latest_of_each_kind_and_heartbeat_goes_first(db, monkeypa
             resume.set()
 
     assert not timed_out.is_set()
-    with closing(sqlite3.connect(db)) as conn:
+    with closing(sqlite3.connect(telemetry_path(db))) as conn:
         assert conn.execute("SELECT * FROM publications ORDER BY rowid").fetchall() == [
             ("snapshot", 1), ("update", 100), ("snapshot", 100),
         ]
@@ -84,11 +85,11 @@ def test_in_flight_heartbeat_cannot_rewind_durable_progress(db, monkeypatch, lat
     resume = threading.Event()
     timed_out = threading.Event()
 
-    def slow_heartbeat(path, *, progress):
+    def slow_heartbeat(path, *, progress, sampled_at):
         started.set()
         if not resume.wait(2):
             timed_out.set()
-        update_heartbeat(path, progress=progress)
+        update_heartbeat(path, progress=progress, sampled_at=sampled_at)
 
     monkeypatch.setattr(telemetry, "update_heartbeat", slow_heartbeat)
     with closing(telemetry.TelemetryWriter(db)) as writer:
@@ -129,12 +130,12 @@ def test_failed_samples_do_not_block_recovery_on_the_same_writer(db, monkeypatch
 
     monkeypatch.setattr(telemetry, "write_game_snapshots", signal_snapshot)
     with closing(telemetry.TelemetryWriter(db)) as writer:
-        with closing(sqlite3.connect(db)) as blocker:
+        with closing(sqlite3.connect(telemetry_path(db))) as blocker:
             if failure == "busy":
                 blocker.execute("BEGIN IMMEDIATE")
             else:
                 blocker.executescript("""
-                    CREATE TRIGGER reject_heartbeat BEFORE UPDATE ON training_state
+                    CREATE TRIGGER reject_heartbeat BEFORE INSERT ON training_heartbeat
                     WHEN NEW.current_step = 1 BEGIN SELECT RAISE(ABORT, 'bad heartbeat'); END;
                     CREATE TRIGGER reject_snapshot BEFORE INSERT ON game_snapshots
                     WHEN NEW.ply = 1 BEGIN SELECT RAISE(ABORT, 'bad snapshot'); END;

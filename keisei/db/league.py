@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any, TypedDict
 
 from keisei.db._connection import _connect
+
+
+def carry_forward_elo(conn: sqlite3.Connection, epoch: int) -> None:
+    """Sample active ratings atomically without modifying the current ratings."""
+    conn.execute(
+        """INSERT INTO elo_history (entry_id, epoch, elo_rating)
+           SELECT id, ?, elo_rating FROM league_entries WHERE status = 'active'""",
+        (epoch,),
+    )
+
 
 DDL = """
 CREATE TABLE IF NOT EXISTS league_entries (

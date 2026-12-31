@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -22,6 +22,8 @@ from typing import Any, Generator, cast
 import torch
 
 from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_write, _connect
+from keisei.db.league import carry_forward_elo
+from keisei.db.writer import publication_lock, submit, writer_active
 from keisei.training.model_registry import build_model
 
 logger = logging.getLogger(__name__)
@@ -338,9 +340,24 @@ class OpponentStore:
     """Manages the collection of checkpoint snapshots available as opponents."""
 
     def __init__(self, db_path: str, league_dir: str) -> None:
-        self.db_path = db_path
-        self.league_dir = Path(league_dir)
+        self._initialize(db_path, Path(league_dir))
         self.league_dir.mkdir(parents=True, exist_ok=True)
+        self._bind_connection(self._new_connection(db_path))
+
+    @classmethod
+    def for_writer(cls, db_path: str, conn: sqlite3.Connection) -> OpponentStore:
+        """Borrow a writer job's transaction for DB-only operations on this thread."""
+        if not conn.in_transaction:
+            raise RuntimeError("A writer store requires an active transaction")
+        store = cls.__new__(cls)
+        store._initialize(db_path, None)
+        # The job owns depth one, including its commit/rollback and connection.
+        store._bind_connection(conn, depth=1)
+        return store
+
+    def _initialize(self, db_path: str, league_dir: Path | None) -> None:
+        self.db_path = db_path
+        self._league_dir = league_dir
         # NOTE: Pins are in-memory only — lost on restart. This is a known
         # limitation; persisting to DB is tracked as keisei-76cc7fdc85.
         self._pinned: set[int] = set()
@@ -352,8 +369,18 @@ class OpponentStore:
         # natively — reads never block writes and vice versa, with busy_timeout
         # retrying brief write conflicts.
         self._local = threading.local()
-        # Open a connection eagerly for the creating thread.
-        self._conn  # triggers lazy creation via property
+
+    @property
+    def league_dir(self) -> Path:
+        if self._league_dir is None:
+            raise RuntimeError("A writer store cannot publish checkpoints")
+        return self._league_dir
+
+    def _bind_connection(self, conn: sqlite3.Connection, *, depth: int = 0) -> None:
+        self._local.conn = conn
+        self._local.transaction_depth = depth
+        self._local.pending_fs_ops = []
+        self._local.lock = threading.RLock()
 
     @staticmethod
     def _new_connection(db_path: str) -> sqlite3.Connection:
@@ -372,10 +399,9 @@ class OpponentStore:
         try:
             return cast(sqlite3.Connection, self._local.conn)
         except AttributeError:
-            self._local.conn = self._new_connection(self.db_path)
-            self._local.transaction_depth = 0
-            self._local.pending_fs_ops = []
-            self._local.lock = threading.RLock()
+            if self._league_dir is None:
+                raise RuntimeError("A writer store cannot be shared across threads") from None
+            self._bind_connection(self._new_connection(self.db_path))
             return cast(sqlite3.Connection, self._local.conn)
 
     @_conn.setter
@@ -417,7 +443,9 @@ class OpponentStore:
         self._local.pending_fs_ops = value
 
     def close(self) -> None:
-        """Close the calling thread's database connection."""
+        """Close the calling thread's connection unless it belongs to a writer job."""
+        if self._league_dir is None:
+            return
         try:
             conn = self._local.conn
         except AttributeError:
@@ -452,7 +480,10 @@ class OpponentStore:
         use either ``_lock`` (for simple reads) or ``transaction()`` (for
         writes), never both.
         """
-        with self._lock:
+        # File publication and its rollback must stay with the process that
+        # owns the tensors. Exclude the command writer until both are final.
+        publishing = self._transaction_depth == 0 and writer_active(self.db_path)
+        with self._lock, publication_lock(self.db_path) if publishing else nullcontext():
             self._transaction_depth += 1
             is_outermost = self._transaction_depth == 1
             try:
@@ -1052,17 +1083,12 @@ class OpponentStore:
         owns that field.  This method only fills elo_history gaps so the
         chart shows continuous lines.
         """
-        # Give chart maintenance a short budget without changing the rating
-        # connection's timeout or delaying the next rollout behind a busy writer.
+        if writer_active(self.db_path):
+            submit(self.db_path, "trainer.elo", {"epoch": epoch})
+            return
         with closing(_connect(self.db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)) as conn, conn:
             _begin_write(conn, "Elo chart")
-            conn.execute(
-                """INSERT INTO elo_history (entry_id, epoch, elo_rating)
-                   SELECT id, ?, elo_rating
-                   FROM league_entries
-                   WHERE status = ?""",
-                (epoch, EntryStatus.ACTIVE),
-            )
+            carry_forward_elo(conn, epoch)
 
     def elo_spread(self, entry_id: int, window: int = 0) -> float:
         """Return Elo spread (max - min) from elo_history for an entry.

@@ -205,14 +205,28 @@ fi
 # ---- Fresh start: wipe DB and checkpoints ----
 
 if [[ "$RESUME" != true ]]; then
-    if [[ -f "$DB_PATH" ]]; then
-        echo "Wiping DB: $DB_PATH"
-        rm -f "$DB_PATH" "${DB_PATH}-wal" "${DB_PATH}-shm"
+    if [[ -L "$DB_PATH" ]]; then
+        echo "Refusing to wipe a symlinked league database; use the target path or --resume." >&2
+        exit 1
     fi
-    if [[ -d "$CKPT_DIR" ]]; then
-        echo "Wiping checkpoints: $CKPT_DIR"
-        rm -rf "$CKPT_DIR"
-    fi
+    mkdir -p "$(dirname "$DB_PATH")"
+    (
+        # Never unlink live locks: a second writer could lock a new inode.
+        if ! flock -n 8 || ! flock -n 9; then
+            echo "League writer or clients still active for $DB_PATH; refusing to wipe." >&2
+            exit 1
+        fi
+        for db in "$DB_PATH" "${DB_PATH}.writer.db" "${DB_PATH}.telemetry.db"; do
+            if [[ -f "$db" ]]; then
+                echo "Wiping DB: $db"
+                rm -f -- "$db" "${db}-wal" "${db}-shm" "${db}-journal"
+            fi
+        done
+        if [[ -d "$CKPT_DIR" ]]; then
+            echo "Wiping checkpoints: $CKPT_DIR"
+            rm -rf "$CKPT_DIR"
+        fi
+    ) 8>>"${DB_PATH}.writer.clients" 9>>"${DB_PATH}.writer.lock"
 fi
 
 # ---- Ensure directories exist ----

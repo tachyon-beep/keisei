@@ -5,20 +5,23 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from keisei.db import SCHEMA_VERSION, _connect, init_db
+from keisei.db.telemetry import telemetry_path
 from keisei.db.tournament_queue import (
     ClaimedPairing,
+    apply_queue_job,
     claim_dynamic_update,
     claim_next_gauntlet,
     claim_next_pairing,
     claim_next_pairings_batch,
+    complete_claim,
     enqueue_gauntlet,
     enqueue_pairings,
     finish_gauntlet,
@@ -32,6 +35,7 @@ from keisei.db.tournament_queue import (
     reset_stale_playing,
     write_worker_heartbeat,
 )
+from keisei.db.writer import writer_session
 
 
 @pytest.fixture
@@ -313,6 +317,12 @@ def test_gauntlets_serialize_in_epoch_order_without_blocking_pairings(db: str) -
 # ── Batch claim ──────────────────────────────────────────────────────
 
 
+def _read_only(path: str) -> sqlite3.Connection:
+    conn = _connect(path)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
 @pytest.mark.parametrize("blocked", [False, True])
 def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch, blocked: bool) -> None:
     if blocked:
@@ -320,12 +330,8 @@ def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch, blo
         assert claim_next_gauntlet(db, worker_id="busy") is not None
         assert claim_next_pairing(db, worker_id="other") is not None
 
-    def read_only(path: str) -> sqlite3.Connection:
-        conn = _connect(path)
-        conn.execute("PRAGMA query_only = ON")
-        return conn
-
-    monkeypatch.setattr("keisei.db.tournament_queue._connect", read_only)
+    monkeypatch.setattr("keisei.db.tournament_queue._connect", _read_only)
+    assert claim_next_pairing(db, worker_id="idle") is None
     assert claim_next_gauntlet(db, worker_id="idle") is None
     assert claim_next_pairings_batch(
         db, worker_id="idle", limit=4, current_epoch=5, max_staleness_epochs=10,
@@ -333,6 +339,17 @@ def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch, blo
 
 
 class TestBatchClaim:
+    def test_completion_requires_the_claimed_pair_and_epoch(self, db: str) -> None:
+        a, b, c = _seed_entries(db)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 1)])
+        claim = claim_next_pairing(db, worker_id="owner")
+        assert claim is not None
+        with closing(_connect(db)) as conn, conn:
+            assert not complete_claim(conn, replace(claim, entry_b_id=c))
+            assert not complete_claim(conn, replace(claim, enqueued_epoch=6))
+            assert complete_claim(conn, claim)
+        assert get_round_status(db, 1) == {"done": 1}
+
     @pytest.mark.parametrize("status", ["pending", "failed"])
     def test_late_cleanup_never_reopens_completed_or_reassigned_jobs(self, db: str, status: str) -> None:
         a, b = _seed_entries(db, 2)
@@ -548,6 +565,47 @@ class TestBatchClaim:
 
 
 class TestWorkerHeartbeat:
+    def test_registration_and_recovery_rollback_with_the_command(self, db: str) -> None:
+        _enqueue_benchmarks(db)
+        assert claim_next_pairing(db, worker_id="gone") is not None
+        assert claim_next_gauntlet(db, worker_id="gone") is not None
+        with closing(_connect(db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            recovered = apply_queue_job(
+                conn, "queue.register_worker", {"worker_id": "new", "pid": os.getpid(), "device": "cpu"},
+            )
+            assert recovered == 2
+            conn.rollback()
+            assert conn.execute("SELECT pid FROM tournament_worker_heartbeat").fetchone() is None
+        assert get_round_status(db, 1) == {"playing": 1}
+        assert claim_next_gauntlet(db, worker_id="other") is None
+
+    def test_writer_recovers_by_client_pid_not_display_heartbeat(
+        self, db: str, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _enqueue_benchmarks(db)
+        with writer_session(db):
+            monkeypatch.setattr("keisei.db.tournament_queue._connect", _read_only)
+            register_worker(db, worker_id="live", pid=os.getpid(), device="cpu")
+            register_worker(db, worker_id="gone", pid=2**30, device="cpu")
+            assert claim_next_pairing(db, worker_id="live") is not None
+            benchmark = claim_next_gauntlet(db, worker_id="gone")
+            assert benchmark is not None
+            # Late display updates must neither steal a live claim nor pin a dead one.
+            write_worker_heartbeat(db, worker_id="live", pid=2**30, device="cpu")
+            write_worker_heartbeat(db, worker_id="gone", pid=os.getpid(), device="cpu")
+            assert reset_stale_playing(db) == 1
+            assert get_round_status(db, 1) == {"playing": 1}
+            assert claim_next_gauntlet(db, worker_id="live") == benchmark
+            finish_gauntlet(db, epoch=benchmark.epoch, worker_id="live", status="done")
+        with closing(_connect(db)) as conn:
+            assert conn.execute(
+                "SELECT pid FROM tournament_worker_heartbeat WHERE worker_id = 'live'",
+            ).fetchone()[0] == os.getpid()
+            assert conn.execute(
+                "SELECT status FROM tournament_gauntlet_queue WHERE epoch = ?", (benchmark.epoch,),
+            ).fetchone()[0] == "done"
+
     def test_duplicate_start_cannot_replace_a_live_owner(self, db: str) -> None:
         a, b = _seed_entries(db, 2)
         enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
@@ -568,15 +626,11 @@ class TestWorkerHeartbeat:
 
     def test_upserts_not_duplicates(self, db: str) -> None:
         write_worker_heartbeat(db, worker_id="w0", pid=1234, device="cuda:1")
-        write_worker_heartbeat(db, worker_id="w0", pid=1234, device="cuda:1")
-        conn = _connect(db)
-        try:
-            row = conn.execute(
-                "SELECT COUNT(*) as n FROM tournament_worker_heartbeat"
-            ).fetchone()
-            assert row["n"] == 1
-        finally:
-            conn.close()
+        write_worker_heartbeat(db, worker_id="w0", pid=5678, device="cpu")
+        health = get_worker_health(db)
+        assert [(worker.worker_id, worker.pid, worker.device) for worker in health] == [("w0", 5678, "cpu")]
+        with closing(_connect(db)) as conn:
+            assert conn.execute("SELECT pid FROM tournament_worker_heartbeat").fetchone() is None
 
     def test_pairings_done_tracked(self, db: str) -> None:
         write_worker_heartbeat(
@@ -587,7 +641,8 @@ class TestWorkerHeartbeat:
 
     def test_stale_workers_excluded(self, db: str) -> None:
         write_worker_heartbeat(db, worker_id="w0", pid=1234, device="cuda:1")
-        time.sleep(1.1)
+        with closing(sqlite3.connect(telemetry_path(db))) as conn, conn:
+            conn.execute("UPDATE tournament_worker_heartbeat SET last_seen = '2000-01-01T00:00:00Z'")
         health = get_worker_health(db, stale_after_seconds=1)
         assert len(health) == 0
 

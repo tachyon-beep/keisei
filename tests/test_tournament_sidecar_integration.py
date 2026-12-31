@@ -27,9 +27,10 @@ from keisei.db.tournament_queue import (
     claim_next_gauntlet,
     enqueue_pairings,
     get_round_status,
+    register_worker,
     reset_stale_playing,
-    write_worker_heartbeat,
 )
+from keisei.db.writer import writer_session
 from keisei.training.concurrent_matches import MatchResult, RoundStats
 from keisei.training.historical_library import HistoricalLibrary
 from keisei.training.match_scheduler import MatchScheduler
@@ -277,7 +278,8 @@ def test_sidecar_uses_scheduled_weights_and_slots_despite_backlog_and_later_refr
     later = store.add_entry(model, "se_resnet", _MODEL_PARAMS, epoch=10, role=Role.RECENT_FIXED)
     HistoricalLibrary(store, HistoricalLibraryConfig(slots=1)).refresh(10)
 
-    _run_sidecar(store, stop_after_batches=2)
+    with writer_session(store.db_path):
+        _run_sidecar(store, stop_after_batches=2)
 
     (row,) = read_gauntlet_history(store.db_path)["results"]
     assert (row["epoch"], row["entry_id"], row["historical_entry_id"]) == (4, learner.id, old.id)
@@ -314,7 +316,7 @@ def test_crash_and_interruption_recover_only_unrated_slots(benchmark_store: Oppo
 
     # The old pool crashed while a worker absent from the new pool owned
     # the unfinished benchmark. Its committed slot must not be rated again.
-    write_worker_heartbeat(store.db_path, worker_id="worker-5", pid=2**30, device="cpu")
+    register_worker(store.db_path, worker_id="worker-5", pid=2**30, device="cpu")
     abandoned = claim_next_gauntlet(store.db_path, worker_id="worker-5")
     assert abandoned is not None and [slot["slot_index"] for slot in abandoned.slots] == [1]
     _run_sidecar(store, stop_after_batches=2)

@@ -375,11 +375,19 @@ def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(
         history=HistoricalLibraryConfig(min_epoch_for_selection=1, refresh_interval_epochs=2),
         gauntlet=GauntletConfig(interval_epochs=2),
     )
-    loop = KataGoTrainingLoop(dataclasses.replace(katago_config, league=league), vecenv=_make_mock_katago_vecenv())
+    training = dataclasses.replace(katago_config.training, checkpoint_interval=2)
+    config = dataclasses.replace(katago_config, training=training, league=league)
+    loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
     first_id = loop._learner_entry_id
     with patch("keisei.db.tournament_queue.get_active_queue_depth", return_value=1):
         loop.run(num_epochs=2, steps_per_epoch=2)
-    with sqlite3.connect(loop.db_path) as db:
+    with closing(sqlite3.connect(loop.db_path)) as db:
+        epoch, step, total, checkpoint = db.execute(
+            "SELECT current_epoch, current_step, total_epochs, checkpoint_path FROM training_state"
+        ).fetchone()
+        assert (epoch, step, total) == (2, loop.global_step, 2)
+        assert Path(checkpoint).is_file()
+        assert db.execute("SELECT epoch FROM metrics ORDER BY id").fetchall() == [(0,), (1,)]
         pairings = db.execute(
             "SELECT q.epoch, e.created_epoch, s.historical_entry_id "
             "FROM tournament_gauntlet_queue q JOIN tournament_gauntlet_slots s USING(epoch) "
@@ -387,6 +395,8 @@ def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(
         ).fetchall()
     assert pairings == [(2, 2, first_id)]
     assert (loop._learner_entry_id == first_id) == (seat_interval != 2)
+    resumed = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
+    assert (resumed.epoch, resumed.global_step, resumed._learner_entry_id) == (epoch, step, loop._learner_entry_id)
 
 
 class TestSeatRotation:

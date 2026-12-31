@@ -12,6 +12,7 @@ from typing import Any
 
 from keisei.db import update_heartbeat, write_game_snapshots
 from keisei.db._connection import WriterBusy
+from keisei.db.training_state import sample_time
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,9 @@ class TelemetryWriter:
 
     def heartbeat(self, epoch: int, step: int, phase: str) -> None:
         with self._ready:
-            self._heartbeat = partial(update_heartbeat, self._db_path, progress=(epoch, step, phase))
+            self._heartbeat = partial(
+                update_heartbeat, self._db_path, progress=(epoch, step, phase), sampled_at=sample_time(),
+            )
             self._ready.notify()
 
     def snapshots(self, games: list[dict[str, Any]], values: list[float], opponent_id: int | None) -> None:

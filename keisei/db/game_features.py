@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from keisei.db._connection import _begin_write, _connect
@@ -52,37 +53,42 @@ def write_game_features(db_path: str, features: list[dict[str, Any]]) -> None:
     conn = _connect(db_path)
     try:
         _begin_write(conn, "tournament game features", attempts=3)
-        conn.executemany(
-            """INSERT INTO game_features
-                   (checkpoint_id, opponent_id, epoch, side, result, total_plies,
-                    first_action, opening_seq_3, opening_seq_6,
-                    rook_moved_ply, king_displacement_20,
-                    first_capture_ply, first_drop_ply,
-                    num_captures,
-                    num_drops, num_promotions, num_early_drops,
-                    rook_moves_in_20, king_moves_in_30, num_repetitions,
-                    termination_reason)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                (
-                    f["checkpoint_id"], f["opponent_id"], f["epoch"],
-                    f["side"], f["result"], f["total_plies"],
-                    f.get("first_action"), f.get("opening_seq_3"), f.get("opening_seq_6"),
-                    f.get("rook_moved_ply"), f.get("king_displacement_20", 0),
-                    f.get("first_capture_ply"), f.get("first_drop_ply"),
-                    f.get("num_captures", 0),
-                    f.get("num_drops", 0), f.get("num_promotions", 0),
-                    f.get("num_early_drops", 0),
-                    f.get("rook_moves_in_20", 0), f.get("king_moves_in_30", 0),
-                    f.get("num_repetitions", 0),
-                    f.get("termination_reason", 0),
-                )
-                for f in features
-            ),
-        )
+        insert_game_features(conn, features)
         conn.commit()
     finally:
         conn.close()
+
+
+def insert_game_features(conn: sqlite3.Connection, features: list[dict[str, Any]]) -> None:
+    """Append a pairing's feature rows in the caller's result transaction."""
+    conn.executemany(
+        """INSERT INTO game_features
+               (checkpoint_id, opponent_id, epoch, side, result, total_plies,
+                first_action, opening_seq_3, opening_seq_6,
+                rook_moved_ply, king_displacement_20,
+                first_capture_ply, first_drop_ply,
+                num_captures,
+                num_drops, num_promotions, num_early_drops,
+                rook_moves_in_20, king_moves_in_30, num_repetitions,
+                termination_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            (
+                f["checkpoint_id"], f["opponent_id"], f["epoch"],
+                f["side"], f["result"], f["total_plies"],
+                f.get("first_action"), f.get("opening_seq_3"), f.get("opening_seq_6"),
+                f.get("rook_moved_ply"), f.get("king_displacement_20", 0),
+                f.get("first_capture_ply"), f.get("first_drop_ply"),
+                f.get("num_captures", 0),
+                f.get("num_drops", 0), f.get("num_promotions", 0),
+                f.get("num_early_drops", 0),
+                f.get("rook_moves_in_20", 0), f.get("king_moves_in_30", 0),
+                f.get("num_repetitions", 0),
+                f.get("termination_reason", 0),
+            )
+            for f in features
+        ),
+    )
 
 
 def read_game_features_for_checkpoint(
