@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any
 
-from keisei.db._connection import _connect
+from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS tournament_stats (
@@ -98,9 +98,9 @@ def _tournament_mode(conn: sqlite3.Connection) -> str | None:
 
 def write_tournament_stats(db_path: str, stats: object, *, mode: str = "in_process") -> None:
     """Store the last in-process round or sidecar batch."""
-    conn = _connect(db_path)
+    conn = _connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_write(conn, "tournament statistics")
         if _tournament_mode(conn) not in (None, mode):
             return
         duration = getattr(stats, "round_duration_s", 0.0)

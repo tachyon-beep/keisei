@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently dropping work.
 
 ### Fixed
+- Busy league databases no longer stall rollouts for live boards and heartbeats.
+  Tournament workers retry writer reservations, publish completed ratings in
+  batches and report recorded games rather than simulations. Style profiles
+  refresh together instead of one player at a time.
 - Tournament workers recover abandoned jobs after a smaller restart. Historical
   benchmarks wait for earlier ratings and use distinct, frozen learner snapshots.
 - The dashboard follows tournament mode changes on resume, counts completed rounds

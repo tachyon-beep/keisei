@@ -1,6 +1,9 @@
 """Tests for StyleProfiler aggregation, classification, and commentary."""
 
-import tempfile
+import sqlite3
+from contextlib import closing
+
+import pytest
 
 from keisei.db import init_db, read_style_profiles, write_game_features
 from keisei.training.style_profiler import (
@@ -153,12 +156,12 @@ class TestProfileStatus:
 class TestStyleProfilerIntegration:
     """Integration test with real DB."""
 
-    def _make_db(self):
-        f = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        init_db(f.name)
+    @pytest.fixture
+    def db_path(self, tmp_path):
+        path = str(tmp_path / "league.db")
+        init_db(path)
         # Need league_entries for FK
-        import sqlite3
-        conn = sqlite3.connect(f.name)
+        conn = sqlite3.connect(path)
         conn.execute(
             "INSERT INTO league_entries "
             "(id, display_name, flavour_facts, architecture, model_params, "
@@ -173,7 +176,7 @@ class TestStyleProfilerIntegration:
         )
         conn.commit()
         conn.close()
-        return f.name
+        return path
 
     def _generate_features(self, db_path, checkpoint_id, count):
         features = []
@@ -203,8 +206,7 @@ class TestStyleProfilerIntegration:
             })
         write_game_features(db_path, features)
 
-    def test_recompute_insufficient_sample(self):
-        db_path = self._make_db()
+    def test_recompute_insufficient_sample(self, db_path):
         self._generate_features(db_path, 1, 10)  # Below threshold
         profiler = StyleProfiler(db_path)
         count = profiler.recompute_all()
@@ -214,8 +216,7 @@ class TestStyleProfilerIntegration:
         assert profiles[0]["profile_status"] == "insufficient"
         assert profiles[0]["primary_style"] is None
 
-    def test_recompute_provisional(self):
-        db_path = self._make_db()
+    def test_recompute_provisional(self, db_path):
         self._generate_features(db_path, 1, 50)
         profiler = StyleProfiler(db_path)
         profiler.recompute_all()
@@ -224,31 +225,47 @@ class TestStyleProfilerIntegration:
         # Should have raw metrics
         assert profiles[0]["raw_metrics"].get("avg_game_length") is not None
 
-    def test_recompute_established(self):
-        db_path = self._make_db()
+    def test_recompute_established(self, db_path):
         self._generate_features(db_path, 1, 100)
         profiler = StyleProfiler(db_path)
         profiler.recompute_all()
         profiles = read_style_profiles(db_path)
         assert profiles[0]["profile_status"] == "established"
 
-    def test_recompute_multiple_checkpoints(self):
-        db_path = self._make_db()
+    def test_recompute_multiple_checkpoints(self, db_path):
         self._generate_features(db_path, 1, 80)
-        self._generate_features(db_path, 2, 80)
+        self._generate_features(db_path, 2, 50)
         profiler = StyleProfiler(db_path)
         count = profiler.recompute_all()
         assert count == 2
         profiles = read_style_profiles(db_path)
         assert len(profiles) == 2
-        # Percentiles should be relative — one should differ from the other
-        p1 = profiles[0]["percentiles"]
-        p2 = profiles[1]["percentiles"]
-        assert isinstance(p1, dict)
-        assert isinstance(p2, dict)
+        assert [p["games_sampled"] for p in profiles] == [80, 50]
+        assert [p["raw_metrics"]["avg_game_length"] for p in profiles] == [119.5, 104.5]
+        assert [p["percentiles"]["avg_game_length"] for p in profiles] == [75.0, 25.0]
 
-    def test_idempotent_recompute(self):
-        db_path = self._make_db()
+    def test_failed_insert_rolls_back_other_checkpoint_update(self, db_path):
+        self._generate_features(db_path, 1, 10)
+        profiler = StyleProfiler(db_path)
+        profiler.recompute_all()
+        previous = read_style_profiles(db_path)
+
+        self._generate_features(db_path, 1, 20)
+        self._generate_features(db_path, 2, 30)
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_second_profile BEFORE INSERT ON style_profiles
+                WHEN NEW.checkpoint_id = 2
+                BEGIN
+                    SELECT RAISE(ABORT, 'rejected profile');
+                END
+            """)
+
+        with pytest.raises(sqlite3.IntegrityError, match="rejected profile"):
+            profiler.recompute_all()
+        assert read_style_profiles(db_path) == previous
+
+    def test_idempotent_recompute(self, db_path):
         self._generate_features(db_path, 1, 80)
         profiler = StyleProfiler(db_path)
         profiler.recompute_all()

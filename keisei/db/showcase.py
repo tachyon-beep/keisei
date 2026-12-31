@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import os
-import random
 import sqlite3
-import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from keisei.db._connection import _begin_claim, _connect
+from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, WriterBusy, _begin_claim, _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS showcase_queue (
@@ -91,28 +89,17 @@ _INSERT_MATCH = (
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 MAX_SHOWCASE_QUEUE_DEPTH = 5
 MAX_SAVED_GAME_MOVES = 2048
-MAX_RETRIES = 3
-RETRY_BASE_DELAY = 0.1
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _retry_write(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] | dict[str, Any] = ()) -> sqlite3.Cursor:
-    """Execute a write with retry on SQLITE_BUSY."""
-    for attempt in range(MAX_RETRIES):
-        try:
-            cursor = conn.execute(sql, params)
-            conn.commit()
-            return cursor
-        except sqlite3.OperationalError as e:
-            if "database is locked" in str(e) and attempt < MAX_RETRIES - 1:
-                delay = RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.05)
-                time.sleep(delay)
-            else:
-                raise
-    raise RuntimeError("unreachable")  # pragma: no cover
+def _write(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...]) -> sqlite3.Cursor:
+    """Reserve before executing; never repeat a statement or commit."""
+    with conn:
+        _begin_write(conn, "showcase update", attempts=3)
+        return conn.execute(sql, params)
 
 
 def parse_showcase_id(value: object) -> int | None:
@@ -136,7 +123,7 @@ def queue_match(
     try:
         # Serialize validation and insertion so simultaneous requests cannot
         # exceed the pending limit or queue an entry removed between reads.
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_write(conn, "queue showcase match", attempts=3)
         if validate_entries:
             found = conn.execute(
                 "SELECT COUNT(*) FROM league_entries WHERE id IN (?, ?) AND status = 'active'",
@@ -146,7 +133,8 @@ def queue_match(
                 raise ValueError("Both league entries must be active")
         if max_pending is not None:
             _require_pending_slots(conn, 1, max_pending)
-        cursor = _retry_write(conn, _INSERT_MATCH, (entry_id_1, entry_id_2, speed, _now_iso()))
+        cursor = conn.execute(_INSERT_MATCH, (entry_id_1, entry_id_2, speed, _now_iso()))
+        conn.commit()
         assert cursor.lastrowid is not None
         return cursor.lastrowid
     finally:
@@ -167,7 +155,7 @@ def queue_tournament(db_path: str, entry_ids: Sequence[int | str], speed: str) -
 
     conn = _connect(db_path)
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_write(conn, "queue showcase tournament", attempts=3)
         if conn.execute(
             "SELECT 1 FROM showcase_queue q JOIN showcase_tournament_games t ON t.queue_id = q.id "
             "WHERE q.status IN ('pending', 'running') LIMIT 1"
@@ -264,7 +252,7 @@ def read_queue_and_tournament(db_path: str) -> tuple[list[dict[str, Any]], dict[
 def cancel_match(db_path: str, queue_id: int) -> bool:
     conn = _connect(db_path)
     try:
-        cursor = _retry_write(
+        cursor = _write(
             conn,
             "UPDATE showcase_queue SET status = 'cancelled', completed_at = ? "
             "WHERE id = ? AND status = 'pending'",
@@ -278,7 +266,7 @@ def cancel_match(db_path: str, queue_id: int) -> bool:
 def update_queue_speed(db_path: str, queue_id: int, speed: str) -> bool:
     conn = _connect(db_path)
     try:
-        cursor = _retry_write(
+        cursor = _write(
             conn, "UPDATE showcase_queue SET speed = ? WHERE id = ? AND status IN ('pending', 'running')",
             (speed, queue_id),
         )
@@ -291,7 +279,7 @@ def create_showcase_game(db_path: str, *, queue_id: int, entry_id_black: str, en
                           elo_black: float, elo_white: float, name_black: str, name_white: str) -> int:
     conn = _connect(db_path)
     try:
-        cursor = _retry_write(conn,
+        cursor = _write(conn,
             """INSERT INTO showcase_games (queue_id, entry_id_black, entry_id_white, elo_black, elo_white,
                name_black, name_white, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)""",
             (queue_id, entry_id_black, entry_id_white, elo_black, elo_white, name_black, name_white, _now_iso()))
@@ -305,7 +293,7 @@ def complete_queue_entry(db_path: str, queue_id: int) -> None:
     """Mark a running queue entry as completed. Uses retry logic."""
     conn = _connect(db_path)
     try:
-        _retry_write(conn,
+        _write(conn,
             "UPDATE showcase_queue SET status = 'completed', completed_at = ? WHERE id = ? AND status = 'running'",
             (_now_iso(), queue_id))
     finally:
@@ -351,38 +339,27 @@ def write_showcase_move(db_path: str, *, game_id: int, ply: int, action_index: i
     """Atomic write: INSERT move + UPDATE total_ply in one transaction."""
     conn = _connect(db_path)
     try:
-        now = _now_iso()
-        for attempt in range(MAX_RETRIES):
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """INSERT OR IGNORE INTO showcase_moves
-                       (game_id, ply, action_index, usi_notation, board_json, hands_json,
-                        current_player, in_check, value_estimate, top_candidates,
-                        move_heatmap_json, move_usi, move_time_ms, created_at, evaluation_json)
-                       VALUES (:game_id, :ply, :action_index, :usi_notation, :board_json, :hands_json,
-                               :current_player, :in_check, :value_estimate, :top_candidates,
-                               :move_heatmap_json, :move_usi, :move_time_ms, :created_at, :evaluation_json)""",
-                    {
-                        "game_id": game_id, "ply": ply, "action_index": action_index,
-                        "usi_notation": usi_notation, "board_json": board_json,
-                        "hands_json": hands_json, "current_player": current_player,
-                        "in_check": int(in_check), "value_estimate": value_estimate,
-                        "top_candidates": top_candidates, "move_heatmap_json": move_heatmap_json,
-                        "move_usi": move_usi,
-                        "move_time_ms": move_time_ms, "created_at": now,
-                        "evaluation_json": evaluation_json,
-                    })
-                conn.execute("UPDATE showcase_games SET total_ply = MAX(total_ply, ?) WHERE id = ?", (ply, game_id))
-                conn.commit()
-                return
-            except sqlite3.OperationalError as e:
-                conn.rollback()
-                if "database is locked" in str(e) and attempt < MAX_RETRIES - 1:
-                    delay = RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.05)
-                    time.sleep(delay)
-                else:
-                    raise
+        with conn:
+            _begin_write(conn, "showcase move", attempts=3)
+            conn.execute(
+                """INSERT OR IGNORE INTO showcase_moves
+                   (game_id, ply, action_index, usi_notation, board_json, hands_json,
+                    current_player, in_check, value_estimate, top_candidates,
+                    move_heatmap_json, move_usi, move_time_ms, created_at, evaluation_json)
+                   VALUES (:game_id, :ply, :action_index, :usi_notation, :board_json, :hands_json,
+                           :current_player, :in_check, :value_estimate, :top_candidates,
+                           :move_heatmap_json, :move_usi, :move_time_ms, :created_at, :evaluation_json)""",
+                {
+                    "game_id": game_id, "ply": ply, "action_index": action_index,
+                    "usi_notation": usi_notation, "board_json": board_json,
+                    "hands_json": hands_json, "current_player": current_player,
+                    "in_check": int(in_check), "value_estimate": value_estimate,
+                    "top_candidates": top_candidates, "move_heatmap_json": move_heatmap_json,
+                    "move_usi": move_usi,
+                    "move_time_ms": move_time_ms, "created_at": _now_iso(),
+                    "evaluation_json": evaluation_json,
+                })
+            conn.execute("UPDATE showcase_games SET total_ply = MAX(total_ply, ?) WHERE id = ?", (ply, game_id))
     finally:
         conn.close()
 
@@ -432,8 +409,8 @@ def read_saved_showcase_game(db_path: str, game_id: int) -> dict[str, Any] | Non
 def mark_game_completed(db_path: str, game_id: int, result: str, total_ply: int) -> None:
     conn = _connect(db_path)
     try:
-        _retry_write(conn, "UPDATE showcase_games SET status = ?, completed_at = ?, total_ply = ? WHERE id = ?",
-                      (result, _now_iso(), total_ply, game_id))
+        _write(conn, "UPDATE showcase_games SET status = ?, completed_at = ?, total_ply = ? WHERE id = ?",
+               (result, _now_iso(), total_ply, game_id))
     finally:
         conn.close()
 
@@ -441,19 +418,25 @@ def mark_game_completed(db_path: str, game_id: int, result: str, total_ply: int)
 def mark_game_abandoned(db_path: str, game_id: int, reason: str) -> None:
     conn = _connect(db_path)
     try:
-        _retry_write(conn, "UPDATE showcase_games SET status = 'abandoned', abandon_reason = ?, completed_at = ? WHERE id = ?",
-                      (reason, _now_iso(), game_id))
+        _write(conn, "UPDATE showcase_games SET status = 'abandoned', abandon_reason = ?, completed_at = ? WHERE id = ?",
+               (reason, _now_iso(), game_id))
     finally:
         conn.close()
 
 
 def write_heartbeat(db_path: str, pid: int) -> None:
-    conn = _connect(db_path)
+    conn = _connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
     try:
-        _retry_write(conn,
-            """INSERT INTO showcase_heartbeat (id, last_heartbeat, runner_pid)
-               VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET last_heartbeat = excluded.last_heartbeat, runner_pid = excluded.runner_pid""",
-            (_now_iso(), pid))
+        with conn:
+            _begin_write(conn, "showcase heartbeat")
+            conn.execute(
+                """INSERT INTO showcase_heartbeat (id, last_heartbeat, runner_pid)
+                   VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                   last_heartbeat = excluded.last_heartbeat, runner_pid = excluded.runner_pid""",
+                (_now_iso(), pid),
+            )
+    except WriterBusy:
+        return  # The next tick supersedes this one, including at startup.
     finally:
         conn.close()
 
@@ -471,6 +454,7 @@ def cleanup_orphaned_games(db_path: str, stale_after_s: float = 60.0) -> int:
     """Recover games unless their recent heartbeat belongs to a living runner."""
     conn = _connect(db_path)
     try:
+        _begin_write(conn, "showcase recovery", attempts=3)
         now = _now_iso()
         hb = conn.execute("SELECT last_heartbeat, runner_pid FROM showcase_heartbeat WHERE id = 1").fetchone()
         if hb:

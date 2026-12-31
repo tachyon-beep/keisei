@@ -246,7 +246,7 @@ class ConcurrentMatchPool:
         if stats.round_duration_s > 0:
             gpm = stats.total_games / stats.round_duration_s * 60
             logger.info(
-                "Round complete: %d/%d pairings, %d games, %d plies in %.1fs "
+                "Simulation complete: %d/%d pairings, %d games, %d plies in %.1fs "
                 "(%.0f games/min, %d loads in %.2fs)",
                 stats.pairings_completed, stats.pairings_requested,
                 stats.total_games, stats.total_plies, stats.round_duration_s,

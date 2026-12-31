@@ -3,6 +3,8 @@
 import dataclasses
 import logging
 import sqlite3
+import threading
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import pytest
 import torch
 
 from keisei.config import AppConfig, DisplayConfig, LeagueConfig, ModelConfig, TrainingConfig
+from keisei.db import read_game_snapshots, read_training_state, write_game_snapshots
 from keisei.training.katago_loop import KataGoTrainingLoop
 from tests.test_katago_loop import _make_mock_katago_vecenv
 
@@ -99,8 +102,6 @@ class TestKataGoTrainingLoopInit:
 
     def test_db_training_state_written(self, katago_config):
         """Verify init writes training state to DB."""
-        from keisei.db import read_training_state
-
         mock_env = _make_mock_katago_vecenv(num_envs=2)
         KataGoTrainingLoop(katago_config, vecenv=mock_env)
         state = read_training_state(katago_config.display.db_path)
@@ -154,10 +155,72 @@ class TestKataGoTrainingLoopRun:
         loop = KataGoTrainingLoop(katago_config, vecenv=mock_env)
         loop.run(num_epochs=2, steps_per_epoch=4)
         metrics = read_metrics_since(katago_config.display.db_path, since_id=0)
-        assert len(metrics) == 2  # one row per epoch
+        assert [(row["epoch"], row["step"]) for row in metrics] == [(0, 4), (1, 8)]
+        state = read_training_state(loop.db_path)
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (2, 8, "rollout")
+
+    def test_blocked_snapshot_does_not_delay_the_next_epoch(self, katago_config):
+        env = _make_mock_katago_vecenv()
+        loop = KataGoTrainingLoop(katago_config, vecenv=env)
+        loop.moves_per_minute = 1
+        loop._last_snapshot_time = -float("inf")
+        started = threading.Event()
+        next_epoch = threading.Event()
+        timed_out = threading.Event()
+        trainer = threading.current_thread()
+        writer_threads = set()
+        step = env.step.side_effect
+
+        def capture_games():
+            assert threading.current_thread() is trainer
+            return [{"ply": loop.global_step, "board": [[1]]}]
+
+        def block_snapshot(*args):
+            writer_threads.add(threading.current_thread())
+            started.set()
+            if not next_epoch.wait(5):
+                timed_out.set()
+            write_game_snapshots(*args)
+
+        def observe_progress(*args, **kwargs):
+            if loop.epoch == 1:
+                assert started.wait(2)
+                next_epoch.set()
+            return step(*args, **kwargs)
+
+        env.get_spectator_data.side_effect = capture_games
+        env.step.side_effect = observe_progress
+        with patch("keisei.training.telemetry.write_game_snapshots", block_snapshot):
+            loop.run(num_epochs=2, steps_per_epoch=2)
+
+        assert not timed_out.is_set()
+        assert len(writer_threads) == 1 and not next(iter(writer_threads)).is_alive()
+        assert read_game_snapshots(loop.db_path)[0]["ply"] == 1
+        state = read_training_state(loop.db_path)
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (2, 4, "rollout")
 
 
 class TestLeagueIntegration:
+    def test_busy_chart_is_disposable_but_other_sql_errors_propagate(self, katago_config, tmp_path):
+        from keisei.db import read_metrics_since
+
+        config = _with_league(katago_config, tmp_path)
+        loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
+        carry = loop.store.carry_forward_elo
+
+        def contend(epoch):
+            with closing(sqlite3.connect(loop.db_path)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                carry(epoch)
+
+        with patch.object(loop.store, "carry_forward_elo", contend):
+            loop.run(num_epochs=1, steps_per_epoch=2)
+        assert read_metrics_since(loop.db_path, 0)[0]["step"] == 2
+
+        with patch.object(loop.store, "carry_forward_elo", side_effect=sqlite3.OperationalError("broken chart SQL")):
+            with pytest.raises(sqlite3.OperationalError, match="broken chart SQL"):
+                loop.run(num_epochs=1, steps_per_epoch=2)
+
     def test_bootstrap_snapshot_at_init(self, katago_config, tmp_path):
         """Pool should have one entry after init (the bootstrap snapshot)."""
         mock_env = _make_mock_katago_vecenv(num_envs=2)
@@ -339,6 +402,10 @@ class TestSeatRotation:
         loop.run(num_epochs=4, steps_per_epoch=2)
         assert loop._learner_entry_id != initial_id
         assert loop.store.get_entry(loop._learner_entry_id).created_epoch == 3
+        state = read_training_state(loop.db_path)
+        assert (state["current_epoch"], state["current_step"], state["learner_entry_id"]) == (
+            4, loop.global_step, loop._learner_entry_id,
+        )
 
     def test_learner_entry_id_updated(self, katago_config):
         """B5 fix: _learner_entry_id should change after rotation."""
@@ -376,15 +443,18 @@ class TestCheckResume:
         # Write checkpoint_path into the DB so _check_resume finds it
         from keisei.db import update_training_progress
         update_training_progress(
-            katago_config.display.db_path, epoch=7, step=42,
-            checkpoint_path=str(ckpt_path),
+            katago_config.display.db_path, epoch=9, step=59,
+            checkpoint_path=str(ckpt_path), phase="update",
         )
 
-        # Now create a second loop — it should resume from the checkpoint
+        # A previous run reported progress beyond the last saved checkpoint.
         mock_env2 = _make_mock_katago_vecenv(num_envs=2)
         loop2 = KataGoTrainingLoop(katago_config, vecenv=mock_env2)
         assert loop2.epoch == 7
         assert loop2.global_step == 42
+        state = read_training_state(loop2.db_path)
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (7, 42, "init")
+        assert state["checkpoint_path"] == str(ckpt_path)
 
     def test_no_resume_when_checkpoint_missing_on_disk(self, katago_config, tmp_path):
         """If the DB points to a checkpoint file that doesn't exist on disk,
@@ -442,6 +512,8 @@ class TestCheckResume:
             mock_load.assert_called_once()
             call_kwargs = mock_load.call_args[1]
             assert call_kwargs.get("skip_optimizer") is True
+        state = read_training_state(katago_config.display.db_path)
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (0, 0, "init")
 
 
 class TestRotateSeatIsolation:
@@ -509,8 +581,6 @@ class TestCheckpointWrittenToDisk:
 
     def test_checkpoint_path_recorded_in_db(self, katago_config, tmp_path):
         """After checkpoint write, the path should be stored in training_state."""
-        from keisei.db import read_training_state
-
         mock_env = _make_mock_katago_vecenv(num_envs=2)
         loop = KataGoTrainingLoop(katago_config, vecenv=mock_env)
         loop.run(num_epochs=5, steps_per_epoch=2)
@@ -519,6 +589,7 @@ class TestCheckpointWrittenToDisk:
         assert state is not None
         assert state.get("checkpoint_path") is not None
         assert "epoch_00004.pt" in state["checkpoint_path"]
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (5, 10, "rollout")
 
 
 class TestRotateSeat:

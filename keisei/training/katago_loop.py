@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,9 +27,9 @@ from keisei.db import (
     read_training_state,
     update_training_progress,
     write_epoch_summary,
-    write_game_snapshots,
     write_training_state,
 )
+from keisei.db._connection import WriterBusy
 from keisei.db.tournament import start_tournament_run
 from keisei.training.algorithm_registry import validate_algorithm_params
 from keisei.training.checkpoint import load_checkpoint, save_checkpoint
@@ -55,6 +56,7 @@ from keisei.training.opponent_store import OpponentEntry, OpponentStore, Role
 from keisei.training.outcomes import GameOutcomeTracker
 from keisei.training.policy import masked_categorical
 from keisei.training.priority_scorer import PriorityScorer
+from keisei.training.telemetry import TelemetryWriter
 from keisei.training.tiered_pool import TieredPool
 from keisei.training.tournament import LeagueTournament
 from keisei.training.tournament_dispatcher import TournamentDispatcher
@@ -625,6 +627,7 @@ class KataGoTrainingLoop:
         self.global_step = 0
         self._phase = "init"
         self._last_heartbeat = time.monotonic()
+        self._telemetry: TelemetryWriter | None = None
 
         # League setup (optional — only if [league] config is present)
         self.store: OpponentStore | None = None
@@ -684,7 +687,6 @@ class KataGoTrainingLoop:
                     dict(config.model.params), epoch=self.epoch,
                 )
                 self._learner_entry_id = bootstrap_entry.id
-            if self._learner_entry_id is not None:
                 update_training_progress(
                     self.db_path, self.epoch, self.global_step,
                     learner_entry_id=self._learner_entry_id,
@@ -808,6 +810,13 @@ class KataGoTrainingLoop:
                 self._learner_entry_id = training_state.get("learner_entry_id", learner_entry_id)
                 # The restored epoch indexes the run-wide schedule. Legacy
                 # warmup_epochs was a seat-relative deadline, not a duration.
+            if self.dist_ctx.is_main:
+                # The previous run may have published progress beyond its last
+                # checkpoint. Reset the cursor before accepting live heartbeats.
+                update_training_progress(
+                    self.db_path, self.epoch, self.global_step, phase=self._phase,
+                    learner_entry_id=self._learner_entry_id,
+                )
             return
 
         # Fresh start — only rank 0 writes training state to DB
@@ -876,15 +885,22 @@ class KataGoTrainingLoop:
                     exc_info=True,
                 )
 
-        # Start background tournament if configured
-        if self._tournament is not None:
-            self._tournament.start()
-
-        try:
-            self._run_training_body(num_epochs, steps_per_epoch)
-        finally:
+        with ExitStack() as resources:
             if self._tournament is not None:
-                self._tournament.stop()
+                self._tournament.start()
+                resources.callback(self._tournament.stop)
+            if self.dist_ctx.is_main:
+                self._telemetry = TelemetryWriter(self.db_path)
+                resources.callback(self._telemetry.close)
+            try:
+                self._run_training_body(num_epochs, steps_per_epoch)
+            except BaseException:
+                # Capture an interrupted rollout or update even within the timer
+                # interval. A completed epoch already has a newer durable cursor.
+                self._maybe_update_heartbeat(force=True)
+                raise
+            finally:
+                self._telemetry = None
 
     def _run_training_body(self, num_epochs: int, steps_per_epoch: int) -> None:
         """Inner training loop — extracted so run() can wrap it in try/finally."""
@@ -1190,7 +1206,7 @@ class KataGoTrainingLoop:
                 )
 
             self._phase = "rollout"
-            self._force_heartbeat()
+            self._maybe_update_heartbeat(force=True)
             _t_rollout_start = time.monotonic()
             _acc_inference = 0.0
             _acc_env_step = 0.0
@@ -1209,7 +1225,6 @@ class KataGoTrainingLoop:
                     ).to(self.device)
                     if bool((step_active_mask & learner_to_move).any()):
                         raise RuntimeError("Unresolved learner decisions must be awaiting an opponent response")
-                self.global_step += 1
 
                 if self._current_opponent is not None:
                     assert pending is not None
@@ -1592,6 +1607,8 @@ class KataGoTrainingLoop:
                 outcome_tracker.resolve(rewards, terminated, truncated, pre_players)
                 obs = torch.from_numpy(np.asarray(step_result.observations)).to(self.device)
                 legal_masks = torch.from_numpy(np.asarray(step_result.legal_masks)).to(self.device)
+                # An interruption heartbeat must not count a failed rollout step.
+                self.global_step += 1
                 self._maybe_write_snapshots()
                 self._maybe_update_heartbeat()
                 _acc_bookkeeping += time.monotonic() - _t2
@@ -1656,7 +1673,7 @@ class KataGoTrainingLoop:
                 )
 
             self._phase = "update"
-            self._force_heartbeat()
+            self._maybe_update_heartbeat(force=True)
             _t_update_start = time.monotonic()
             losses = self.ppo.update(
                 self.buffer, next_values,
@@ -1707,7 +1724,10 @@ class KataGoTrainingLoop:
             # Uses atomic INSERT...SELECT to avoid TOCTOU race with the
             # tournament thread that updates elo_rating concurrently.
             if self.dist_ctx.is_main and self.store is not None:
-                self.store.carry_forward_elo(epoch=epoch_i)
+                try:
+                    self.store.carry_forward_elo(epoch=epoch_i)
+                except WriterBusy:
+                    logger.warning("Skipping Elo chart carry-forward for epoch %d: writer busy", epoch_i)
 
             learner_snapshot: OpponentEntry | None = None
             if self.dist_ctx.is_main:
@@ -1753,8 +1773,10 @@ class KataGoTrainingLoop:
                     "white_win_rate": white_win_count / ended if ended else None,
                 }
                 try:
+                    # Metrics index the epoch just trained; progress, like a
+                    # checkpoint or seat rotation, counts completed epochs.
                     write_epoch_summary(
-                        self.db_path, metrics, epoch_i, self.global_step,
+                        self.db_path, metrics, epoch_i + 1, self.global_step, phase=self._phase,
                     )
                 except Exception:
                     logger.exception("Failed to write epoch summary for epoch %d — continuing", epoch_i)
@@ -1859,6 +1881,7 @@ class KataGoTrainingLoop:
                         try:
                             update_training_progress(
                                 self.db_path, epoch_i + 1, self.global_step, str(ckpt_path),
+                                phase=self._phase,
                             )
                         except Exception:
                             logger.exception("Failed to record checkpoint path in DB — continuing")
@@ -1891,7 +1914,7 @@ class KataGoTrainingLoop:
         try:
             update_training_progress(
                 self.db_path, epoch + 1, self.global_step,
-                learner_entry_id=new_entry.id,
+                phase=self._phase, learner_entry_id=new_entry.id,
             )
         except Exception:
             logger.exception("Failed to write learner_entry_id after seat rotation")
@@ -1899,35 +1922,16 @@ class KataGoTrainingLoop:
         logger.info("Seat rotation after epoch %d: learner_entry=%d", epoch + 1, new_entry.id)
         return new_entry
 
-    def _force_heartbeat(self) -> None:
-        """Write phase transition to DB immediately (skips timer check)."""
-        if not self.dist_ctx.is_main:
-            return
-        self._last_heartbeat = time.monotonic()
-        try:
-            update_training_progress(
-                self.db_path, self.epoch, self.global_step, phase=self._phase,
-            )
-        except Exception:
-            pass  # best-effort — don't let a heartbeat failure stop training
-
-    def _maybe_update_heartbeat(self) -> None:
-        if not self.dist_ctx.is_main:
+    def _maybe_update_heartbeat(self, *, force: bool = False) -> None:
+        if self._telemetry is None:
             return
         now = time.monotonic()
-        if now - self._last_heartbeat >= 10.0:
+        if force or now - self._last_heartbeat >= 10.0:
             self._last_heartbeat = now
-            try:
-                update_training_progress(
-                    self.db_path, self.epoch, self.global_step, phase=self._phase,
-                )
-            except Exception:
-                logger.exception("Heartbeat DB write failed — continuing")
+            self._telemetry.heartbeat(self.epoch, self.global_step, self._phase)
 
     def _maybe_write_snapshots(self) -> None:
-        if not self.dist_ctx.is_main:
-            return
-        if self.moves_per_minute <= 0:
+        if self._telemetry is None or self.moves_per_minute <= 0:
             return
         now = time.monotonic()
         interval = 60.0 / self.moves_per_minute
@@ -1937,35 +1941,12 @@ class KataGoTrainingLoop:
 
         if not hasattr(self.vecenv, "get_spectator_data"):
             return
-        spectator_data = self.vecenv.get_spectator_data()
-        snapshots = []
-        for i, game_data in enumerate(spectator_data):
-            snapshots.append({
-                "game_id": i,
-                "board_json": json.dumps(game_data.get("board", [])),
-                "hands_json": json.dumps(game_data.get("hands", {})),
-                "current_player": game_data.get("current_player", "black"),
-                "ply": game_data.get("ply", 0),
-                "is_over": int(game_data.get("is_over", False)),
-                "result": game_data.get("result", "in_progress"),
-                "sfen": game_data.get("sfen", ""),
-                "in_check": int(game_data.get("in_check", False)),
-                "move_history_json": json.dumps(game_data.get("move_history", [])),
-                "value_estimate": (
-                    self.latest_values[i]
-                    if i < len(self.latest_values)
-                    else 0.0
-                ),
-                "opponent_id": (
-                    self._current_opponent_entry.id
-                    if self._current_opponent_entry is not None
-                    else None
-                ),
-            })
-        try:
-            write_game_snapshots(self.db_path, snapshots)
-        except Exception:
-            logger.exception("Snapshot DB write failed — continuing")
+        # Only the trainer touches VecEnv. Its PyO3 getter builds an independent
+        # tree of Python dictionaries/lists, which the writer owns from here.
+        self._telemetry.snapshots(
+            self.vecenv.get_spectator_data(), self.latest_values,
+            self._current_opponent_entry.id if self._current_opponent_entry is not None else None,
+        )
 
 
 def main() -> None:

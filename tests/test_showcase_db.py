@@ -289,6 +289,18 @@ class TestGameOperations:
 
 
 class TestHeartbeat:
+    def test_busy_heartbeat_is_superseded_on_next_tick(self, db: str) -> None:
+        write_heartbeat(db, pid=1)
+        writer = _connect(db)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            write_heartbeat(db, pid=2)
+            assert read_heartbeat(db)["runner_pid"] == 1
+        finally:
+            writer.close()
+        write_heartbeat(db, pid=3)
+        assert read_heartbeat(db)["runner_pid"] == 3
+
     def test_write_and_read_heartbeat(self, db: str) -> None:
         write_heartbeat(db, pid=12345)
         hb = read_heartbeat(db)

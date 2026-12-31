@@ -28,6 +28,7 @@ from keisei.db.tournament_queue import (
     mark_pairing_done,
     register_worker,
     release_dynamic_update,
+    release_pairings,
     reset_stale_playing,
     write_worker_heartbeat,
 )
@@ -332,6 +333,20 @@ def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch, blo
 
 
 class TestBatchClaim:
+    @pytest.mark.parametrize("status", ["pending", "failed"])
+    def test_late_cleanup_never_reopens_completed_or_reassigned_jobs(self, db: str, status: str) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 1), (a, b, 1)])
+        old = claim_next_pairings_batch(db, worker_id="old", limit=2, current_epoch=5, max_staleness_epochs=1)
+        mark_pairing_done(db, old[0].id)
+        release_pairings(db, old, status="pending")
+        new = claim_next_pairing(db, worker_id="new")
+        assert new is not None and new.id == old[1].id
+        release_pairings(db, old, status=status)
+        assert get_round_status(db, 1) == {"done": 1, "playing": 1}
+        with closing(_connect(db)) as conn:
+            assert conn.execute("SELECT worker_id FROM tournament_pairing_queue WHERE id=?", (new.id,)).fetchone()[0] == "new"
+
     def test_empty_queue_returns_empty_list(self, db: str) -> None:
         batch = claim_next_pairings_batch(
             db, worker_id="w0", limit=8,

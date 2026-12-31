@@ -43,7 +43,11 @@ from keisei.db.snapshots import (
     read_game_snapshots_since,
     write_game_snapshots,
 )
-from keisei.db.style_profiles import read_style_profiles, write_style_profile
+from keisei.db.style_profiles import (
+    read_style_profiles,
+    write_style_profile,
+    write_style_profiles,
+)
 from keisei.db.tournament import read_tournament_stats, write_tournament_stats
 from keisei.db.training_state import (
     read_training_state,
@@ -158,5 +162,6 @@ __all__ = [
     "read_game_features_for_checkpoint",
     "read_all_game_features",
     "write_style_profile",
+    "write_style_profiles",
     "read_style_profiles",
 ]

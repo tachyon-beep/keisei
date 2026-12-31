@@ -28,6 +28,7 @@ from typing import Any, Literal
 import torch
 
 from keisei.config import ConcurrencyConfig, DynamicConfig, GauntletConfig, RoleEloConfig, load_config
+from keisei.db._connection import WriterBusy
 from keisei.db.tournament import write_tournament_stats
 from keisei.db.tournament_queue import (
     ClaimedGauntlet,
@@ -36,8 +37,8 @@ from keisei.db.tournament_queue import (
     claim_next_pairings_batch,
     complete_claim,
     finish_gauntlet,
-    mark_pairing_done,
     register_worker,
+    release_pairings,
     write_worker_heartbeat,
 )
 from keisei.training.concurrent_matches import (
@@ -58,7 +59,7 @@ from keisei.training.opponent_store import (
     compute_elo_update,
 )
 from keisei.training.role_elo import RoleEloTracker
-from keisei.training.tournament import majority_wins_result
+from keisei.training.tournament import majority_wins_result, publish_match_features
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,8 @@ class TournamentWorker:
         while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
             try:
                 self._heartbeat()
+            except WriterBusy:
+                continue  # Already logged; the next heartbeat supersedes this one.
             except sqlite3.Error:
                 logger.exception("Failed to publish tournament heartbeat")
 
@@ -146,11 +149,6 @@ class TournamentWorker:
             self.worker_id, self.device,
             self.concurrency.parallel_matches, self.concurrency.total_envs,
         )
-        # Bursts of concurrent commits can outlast the 5s dashboard timeout.
-        # Wait for the writer on this thread's rating connection only, before
-        # reading Elo; never retry a potentially committed result.
-        self.store._conn.execute("PRAGMA busy_timeout = 30000")
-
         if self._vecenv_factory is None:
             from shogi_gym import VecEnv
 
@@ -193,6 +191,19 @@ class TournamentWorker:
                 self.worker_id, self._pairings_done,
             )
 
+    def _finish_job(self, finish: Callable[[], None]) -> None:
+        """Don't claim more work while an owned queue transition is outstanding."""
+        while True:
+            try:
+                finish()
+                return
+            except WriterBusy:
+                # Only poll an ownership-guarded status change, never a rating.
+                # On shutdown the startup sweep recovers any remaining claims.
+                if self._stop_event.wait(POLL_INTERVAL_SECONDS):
+                    logger.warning("Stopping with a busy tournament queue; leaving claims for recovery")
+                    return
+
     def _play_gauntlet(self, vecenv: Any, claim: ClaimedGauntlet) -> None:
         """Run the dispatched checkpoint and slots, not the current live pool."""
         status: Literal["pending", "done", "failed"] = "failed"
@@ -224,10 +235,16 @@ class TournamentWorker:
                     "Gauntlet at epoch %d recorded only %d/%d slots",
                     claim.epoch, played, len(claim.slots),
                 )
+        except WriterBusy:
+            # On reclaim, only the slots without committed history will run.
+            status = "pending"
+            logger.warning("Returning unfinished benchmark at epoch %d to the queue", claim.epoch)
         except Exception:
             logger.exception("Gauntlet failed at epoch %d", claim.epoch)
         finally:
-            finish_gauntlet(self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status=status)
+            self._finish_job(lambda: finish_gauntlet(
+                self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status=status,
+            ))
 
     def _play_batch(
         self, vecenv: Any, batch: list[ClaimedPairing],
@@ -239,6 +256,7 @@ class TournamentWorker:
         # dispatcher enqueues duplicate pairs, so we can't key by IDs — we
         # match results back by OpponentEntry object identity below.
         claims_in_order: list[ClaimedPairing] = []
+        missing: list[ClaimedPairing] = []
         pairings: list[tuple[OpponentEntry, OpponentEntry]] = []
         for claim in batch:
             entry_a = self.store.get_entry(claim.entry_a_id)
@@ -248,11 +266,13 @@ class TournamentWorker:
                     "Entry disappeared for claim %d (a=%s b=%s) — marking failed",
                     claim.id, claim.entry_a_id, claim.entry_b_id,
                 )
-                mark_pairing_done(self.db_path, claim.id, status="failed")
+                missing.append(claim)
                 continue
             pairings.append((entry_a, entry_b))
             claims_in_order.append(claim)
 
+        if missing:
+            self._finish_job(lambda: release_pairings(self.db_path, missing, status="failed"))
         if not pairings:
             return
 
@@ -294,8 +314,7 @@ class TournamentWorker:
                 "run_round raised — marking all %d claimed pairings failed",
                 len(claims_in_order),
             )
-            for claim in claims_in_order:
-                mark_pairing_done(self.db_path, claim.id, status="failed")
+            self._finish_job(lambda: release_pairings(self.db_path, claims_in_order, status="failed"))
             return
 
         self._record_results(
@@ -324,71 +343,79 @@ class TournamentWorker:
         ``league_results`` / ``head_to_head`` / ``elo_history`` aligned with
         ``tournament_pairing_queue`` per round.
         """
-        unmatched_indices: set[int] = set(range(len(pairings)))
+        # Each get_entry creates a distinct object, even for repeated IDs.
+        unmatched = {
+            (id(a), id(b)): claim for (a, b), claim in zip(pairings, claims_in_order, strict=True)
+        }
+        matched: list[tuple[MatchResult, ClaimedPairing]] = []
         for result in results:
-            match_idx: int | None = None
-            for i in unmatched_indices:
-                if (pairings[i][0] is result.entry_a
-                        and pairings[i][1] is result.entry_b):
-                    match_idx = i
-                    break
-            if match_idx is None:
-                logger.warning(
-                    "Result for (%d,%d) has no matching claim in batch — skipping",
-                    result.entry_a.id, result.entry_b.id,
-                )
+            if not (result.a_wins or result.b_wins or result.draws):
                 continue
-            unmatched_indices.discard(match_idx)
-            claim = claims_in_order[match_idx]
-            total = result.a_wins + result.b_wins + result.draws
-            if total == 0:
-                mark_pairing_done(self.db_path, claim.id, status="failed")
+            claim = unmatched.pop((id(result.entry_a), id(result.entry_b)), None)
+            if claim is None:
+                logger.warning("No claim for result (%d,%d)", result.entry_a.id, result.entry_b.id)
                 continue
-            try:
-                # One durable commit: a crash must never leave a rated game
-                # eligible for replay by the restart sweep.
-                with self.store.transaction(immediate=True):
-                    if not complete_claim(self.store._conn, claim):
-                        logger.warning("Pairing %d is no longer owned; skipping result", claim.id)
-                        continue
-                    self._write_match_result(result, claim.enqueued_epoch)
-                self._pairings_done += 1
-            except Exception:
-                logger.exception(
-                    "Failed to record result for %s vs %s — marking pairing failed",
-                    result.entry_a.display_name, result.entry_b.display_name,
-                )
-                mark_pairing_done(self.db_path, claim.id, status="failed")
-                continue
-            # Persist per-game feature rows (drives StyleProfiler later).
-            # Independent of match-result write: feature failure must not
-            # un-mark the pairing or rewind Elo.
-            self._write_game_features(result)
-            # Match records retain the pre-update counts. Learning errors cannot
-            # undo a completed pairing or its result; the trainer handles them.
-            self._train_dynamic_entries(result)
+            matched.append((result, claim))
 
-        for i in unmatched_indices:
-            claim = claims_in_order[i]
-            logger.warning(
-                "Pairing %d (%d vs %d) had no result from run_round — "
-                "marking failed",
-                claim.id, claim.entry_a_id, claim.entry_b_id,
-            )
-            mark_pairing_done(self.db_path, claim.id, status="failed")
+        recorded: list[tuple[MatchResult, int]] = []
+        try:
+            # Reserve once for the batch; read each rating after all previous
+            # updates. Neither feature encoding nor model training holds the writer.
+            with self.store.transaction(immediate=True, operation="tournament ratings"):
+                for result, claim in matched:
+                    if self._record_claim(result, claim):
+                        recorded.append((result, claim.enqueued_epoch))
+                for claim in unmatched.values():
+                    logger.warning("Pairing %d had no result from run_round", claim.id)
+                    complete_claim(self.store._conn, claim, status="failed")
+        except WriterBusy:
+            # BEGIN timed out before any result was applied. Never turn a
+            # transient conflict into a permanently failed tournament round.
+            logger.warning("Returning %d unrated pairings to the queue", len(claims_in_order))
+            self._finish_job(lambda: release_pairings(self.db_path, claims_in_order, status="pending"))
+            return
+        except sqlite3.Error:
+            # An ambiguous commit must not be replayed. Only still-playing
+            # claims can be failed; already committed results remain untouched.
+            logger.exception("Failed to commit tournament batch")
+            self._finish_job(lambda: release_pairings(self.db_path, claims_in_order, status="failed"))
+            return
 
-        # One batch can cover part of a round or span several rounds. Use it
-        # only for throughput; round completion comes from the durable queue.
+        self._pairings_done += len(recorded)
+        stats.pairings_completed = len(recorded)
+        stats.total_games = sum(r.a_wins + r.b_wins + r.draws for r, _ in recorded)
+        logger.info(
+            "Batch recorded: %d/%d pairings, %d games (simulation %.1fs)",
+            stats.pairings_completed, stats.pairings_requested, stats.total_games, stats.round_duration_s,
+        )
+        publish_match_features(self.db_path, recorded)
         try:
             write_tournament_stats(self.db_path, stats, mode="sidecar")
         except sqlite3.Error:
             logger.exception("Failed to publish tournament batch statistics")
-        if stats.round_duration_s > 0:
-            logger.info(
-                "Batch complete: %d/%d pairings, %d games in %.1fs",
-                stats.pairings_completed, stats.pairings_requested,
-                stats.total_games, stats.round_duration_s,
-            )
+        for result, _ in recorded:
+            self._train_dynamic_entries(result)
+
+    def _record_claim(self, result: MatchResult, claim: ClaimedPairing) -> bool:
+        """Isolate a rejected pairing without undoing its batch neighbors."""
+        conn = self.store._conn
+        conn.execute("SAVEPOINT pairing")
+        try:
+            if not complete_claim(conn, claim):
+                logger.warning("Pairing %d is no longer owned; skipping result", claim.id)
+                return False
+            self._write_match_result(result, claim.enqueued_epoch)
+            return True
+        except Exception:
+            if not conn.in_transaction:  # SQLite rolled back the entire batch.
+                raise
+            conn.execute("ROLLBACK TO pairing")
+            logger.exception("Failed to record pairing %d", claim.id)
+            complete_claim(conn, claim, status="failed")
+            return False
+        finally:
+            if conn.in_transaction:
+                conn.execute("RELEASE pairing")
 
     @staticmethod
     def _is_trainable_match(a: OpponentEntry, b: OpponentEntry) -> bool:
@@ -416,18 +443,6 @@ class TournamentWorker:
                     trainer.update(entry, str(self.device))
                 except Exception:
                     logger.exception("Dynamic sidecar update failed for entry %d", entry.id)
-
-    def _write_game_features(self, result: MatchResult) -> None:
-        """Persist completed per-game feature rows for one match."""
-        tracker = result.feature_tracker
-        if tracker is None or not tracker.completed_rows:
-            return
-        try:
-            from keisei.db import write_game_features
-            rows = [r.to_dict() for r in tracker.completed_rows]
-            write_game_features(self.db_path, rows)
-        except Exception:
-            logger.warning("Failed to write game features", exc_info=True)
 
     def _write_match_result(self, result: MatchResult, epoch: int) -> None:
         entry_a_id = result.entry_a.id
@@ -475,8 +490,8 @@ class TournamentWorker:
             )
             self.store.update_elo(entry_a_id, new_a_elo, epoch=epoch)
             self.store.update_elo(entry_b_id, new_b_elo, epoch=epoch)
-        logger.info(
-            "  %s vs %s — %dW %dL %dD (Elo: %.0f→%.0f / %.0f→%.0f)",
+        logger.debug(
+            "  Staged %s vs %s — %dW %dL %dD (Elo: %.0f→%.0f / %.0f→%.0f)",
             current_a.display_name, current_b.display_name,
             result.a_wins, result.b_wins, result.draws,
             current_a.elo_rating, new_a_elo,

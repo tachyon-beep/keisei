@@ -171,7 +171,7 @@ class HistoricalGauntlet:
 
                 # A committed result is also the sidecar's restart marker. Never
                 # advance Elo without the corresponding history row, or vice versa.
-                with self.store.transaction(immediate=True):
+                with self.store.transaction(immediate=True, operation="historical benchmark result"):
                     current_learner = self.store.get_entry(learner_entry.id)
                     if current_learner is None:
                         logger.warning(

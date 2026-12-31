@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from keisei.db._connection import _begin_claim, _connect
+from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_claim, _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS tournament_pairing_queue (
@@ -129,6 +129,7 @@ def enqueue_pairings(
     conn = _connect(db_path)
     try:
         with conn:
+            _begin_write(conn, "enqueue pairings", attempts=3)
             conn.executemany(
                 "INSERT INTO tournament_pairing_queue "
                 "(round_id, entry_a_id, entry_b_id, games_target, "
@@ -157,7 +158,8 @@ def claim_next_pairing(
     """
     conn = _connect(db_path)
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if not _begin_claim(conn, "tournament_pairing_queue"):
+            return None
         try:
             row = conn.execute(
                 "SELECT id FROM tournament_pairing_queue "
@@ -268,13 +270,32 @@ def claim_next_pairings_batch(
         conn.close()
 
 
-def complete_claim(conn: sqlite3.Connection, claim: ClaimedPairing) -> bool:
-    """Finish an owned pairing in the same transaction as its result and ratings."""
+def complete_claim(
+    conn: sqlite3.Connection, claim: ClaimedPairing, *, status: Literal["done", "failed"] = "done",
+) -> bool:
+    """Finish only the caller's still-playing pairing, inside its result transaction."""
     return conn.execute(
-        "UPDATE tournament_pairing_queue SET status = 'done', completed_at = ? "
+        "UPDATE tournament_pairing_queue SET status = ?, completed_at = ? "
         "WHERE id = ? AND status = 'playing' AND worker_id = ?",
-        (_now_iso(), claim.id, claim.worker_id),
+        (status, _now_iso(), claim.id, claim.worker_id),
     ).rowcount == 1
+
+
+def release_pairings(
+    db_path: str, claims: list[ClaimedPairing], *, status: Literal["pending", "failed"],
+) -> None:
+    """Return unrated work or report a simulation failure without touching a new owner."""
+    with closing(_connect(db_path)) as conn, conn:
+        _begin_write(conn, "release tournament pairings")
+        if status == "pending":
+            conn.executemany(
+                "UPDATE tournament_pairing_queue SET status = 'pending', worker_id = NULL, claimed_at = NULL "
+                "WHERE id = ? AND status = 'playing' AND worker_id = ?",
+                ((claim.id, claim.worker_id) for claim in claims),
+            )
+        else:
+            for claim in claims:
+                complete_claim(conn, claim, status="failed")
 
 
 def mark_pairing_done(
@@ -357,7 +378,7 @@ def _recovery_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
         conn.executescript(DDL)
         # No other worker may register, claim or finish between the liveness
         # check and the updates to both queues.
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_write(conn, "tournament worker recovery", attempts=3)
         yield conn
 
 
@@ -492,6 +513,7 @@ def finish_gauntlet(
     conn = _connect(db_path)
     try:
         with conn:
+            _begin_write(conn, "finish historical benchmark")
             if status == "pending":
                 conn.execute(
                     "UPDATE tournament_gauntlet_queue "
@@ -532,7 +554,8 @@ def write_worker_heartbeat(
     worker_id: str, pid: int, device: str, pairings_done: int = 0,
 ) -> None:
     """Upsert a worker heartbeat row. Sets last_seen to now."""
-    with closing(_connect(db_path)) as conn, conn:
+    with closing(_connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)) as conn, conn:
+        _begin_write(conn, "tournament heartbeat")
         _upsert_heartbeat(conn, worker_id, pid, device, pairings_done)
 
 

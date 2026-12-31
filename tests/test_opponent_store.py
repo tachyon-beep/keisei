@@ -121,6 +121,24 @@ class TestOpponentEntry:
 
 
 class TestOpponentStoreBasics:
+    def test_other_writer_can_commit_while_collecting_snapshot_weights(self, store_db, league_dir):
+        model = torch.nn.Linear(2, 2)
+
+        def publish_concurrently(module, prefix, keep_vars):
+            conn = sqlite3.connect(store_db, timeout=0)
+            try:
+                conn.execute("UPDATE league_meta SET bootstrapped = 1 WHERE id = 1")
+                conn.commit()
+            finally:
+                conn.close()
+
+        model.register_state_dict_pre_hook(publish_concurrently)
+        with OpponentStore(store_db, str(league_dir)) as store:
+            entry = store.add_entry(model, "resnet", {}, epoch=1)
+            assert store.is_bootstrapped()
+            saved = torch.load(entry.checkpoint_path, weights_only=True)
+            torch.testing.assert_close(saved["weight"], model.weight)
+
     def test_add_entry_with_role(self, store_db, league_dir):
         store = OpponentStore(store_db, str(league_dir))
         model = torch.nn.Linear(10, 10)

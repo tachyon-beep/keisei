@@ -2,6 +2,7 @@
 
 import sqlite3
 import tempfile
+from contextlib import closing
 
 import pytest
 
@@ -13,6 +14,7 @@ from keisei.db import (
     read_style_profiles,
     write_game_features,
     write_style_profile,
+    write_style_profiles,
 )
 
 
@@ -171,6 +173,21 @@ class TestGameFeatures:
 
 
 class TestStyleProfiles:
+    def test_empty_batch_and_json_errors_need_no_writer(self, db_path):
+        profile = {
+            "checkpoint_id": 1,
+            "recomputed_at": "2026-01-01T00:00:00Z",
+            "profile_status": "provisional",
+            "games_sampled": 50,
+        }
+        invalid = {**profile, "checkpoint_id": 2, "raw_metrics": {"bad": object()}}
+        with closing(sqlite3.connect(db_path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            write_style_profiles(db_path, [])
+            with pytest.raises(TypeError, match="not JSON serializable"):
+                write_style_profiles(db_path, [profile, invalid])
+        assert read_style_profiles(db_path) == []
+
     def test_write_and_read(self, db_path):
         write_style_profile(db_path, {
             "checkpoint_id": 1,

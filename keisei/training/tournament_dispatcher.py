@@ -72,7 +72,7 @@ class TournamentDispatcher:
 
         # Use the store's transaction connection so a worker can never see a
         # partial schedule or a checkpoint without its corresponding queue row.
-        with self.store.transaction(immediate=True):
+        with self.store.transaction(immediate=True, operation="schedule historical benchmark"):
             conn = self.store._conn
             if gauntlet_scheduled(conn, epoch):
                 return False

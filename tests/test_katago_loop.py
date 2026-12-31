@@ -2,7 +2,9 @@
 """Unit tests for KataGoTrainingLoop (mocked I/O)."""
 
 import dataclasses
+import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -11,9 +13,10 @@ import pytest
 import torch
 
 from keisei.config import AppConfig, DisplayConfig, LeagueConfig, ModelConfig, TrainingConfig
-from keisei.db import update_training_progress
+from keisei.db import read_training_state, update_heartbeat
 from keisei.training.distributed import DistributedContext
 from keisei.training.katago_loop import KataGoTrainingLoop
+from keisei.training.telemetry import TelemetryWriter
 
 
 def _make_mock_katago_vecenv(
@@ -219,11 +222,12 @@ class TestRankGating:
              patch("keisei.training.katago_loop.dist.broadcast_object_list"):
             loop = KataGoTrainingLoop(config, vecenv=mock_env, dist_ctx=ctx)
 
-        with patch("keisei.training.katago_loop.write_epoch_summary") as mock_write, \
-             patch("keisei.training.katago_loop.dist.barrier"), \
+        loop.moves_per_minute = 60
+        with patch("keisei.training.katago_loop.dist.barrier"), \
              patch("keisei.training.katago_loop.dist.all_reduce"):
             loop.run(num_epochs=1, steps_per_epoch=2)
-            mock_write.assert_not_called()
+        assert not Path(loop.db_path).exists()
+        mock_env.get_spectator_data.assert_not_called()
 
 
 class TestCreateLrSchedulerUnknownType:
@@ -337,71 +341,45 @@ class TestArchitectureAlgorithmMismatchGuard:
             KataGoTrainingLoop(config, vecenv=mock_env)
 
 
-class TestMaybeUpdateHeartbeat:
-    """C2: _maybe_update_heartbeat() time guard."""
-
-    def test_heartbeat_fires_after_10_seconds(self, tmp_path):
-        """When >= 10s have elapsed, heartbeat should update the DB."""
-        config = _make_config(tmp_path)
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        with patch("keisei.training.katago_loop.update_training_progress") as mock_update:
-            # Simulate 11 seconds elapsed
-            loop._last_heartbeat = time.monotonic() - 11.0
-            old_heartbeat = loop._last_heartbeat
+class TestTrainingTelemetry:
+    def test_periodic_heartbeat_publishes_only_when_due(self, tmp_path):
+        loop = KataGoTrainingLoop(_make_config(tmp_path), vecenv=_make_mock_katago_vecenv())
+        loop._phase = "rollout"
+        loop._last_heartbeat = time.monotonic() - 11.0
+        with closing(TelemetryWriter(loop.db_path)) as loop._telemetry:
+            loop.global_step = 7
+            loop._maybe_update_heartbeat()
+            loop.global_step = 8
             loop._maybe_update_heartbeat()
 
-            mock_update.assert_called_once()
-            # _last_heartbeat should have been refreshed
-            assert loop._last_heartbeat > old_heartbeat
+        state = read_training_state(loop.db_path)
+        assert (state["current_step"], state["phase"]) == (7, "rollout")
 
-    def test_heartbeat_skipped_within_10_seconds(self, tmp_path):
-        """When < 10s have elapsed, heartbeat should NOT fire."""
-        config = _make_config(tmp_path)
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
+    def test_interrupted_rollout_publishes_last_step_and_joins_writer(self, tmp_path):
+        env = _make_mock_katago_vecenv()
+        loop = KataGoTrainingLoop(_make_config(tmp_path), vecenv=env)
+        writers = set()
 
-        with patch("keisei.training.katago_loop.update_training_progress") as mock_update:
-            # Just set heartbeat to now — well within the 10s window
-            loop._last_heartbeat = time.monotonic()
-            loop._maybe_update_heartbeat()
+        def record_writer(*args, **kwargs):
+            writers.add(threading.current_thread())
+            update_heartbeat(*args, **kwargs)
 
-            mock_update.assert_not_called()
+        # Fail during the second step, before the next periodic heartbeat.
+        step = env.step.side_effect
 
-    def test_heartbeat_db_error_does_not_crash(self, tmp_path):
-        """A transient DB error in _maybe_update_heartbeat must not crash the loop."""
-        config = _make_config(tmp_path)
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
+        def interrupt(actions):
+            if env.step.call_count == 2:
+                raise RuntimeError("interrupted")
+            return step(actions)
 
-        with patch(
-            "keisei.training.katago_loop.update_training_progress",
-            side_effect=OSError("disk full"),
-        ):
-            loop._last_heartbeat = time.monotonic() - 11.0
-            # Should NOT raise — error is caught and logged
-            loop._maybe_update_heartbeat()
+        env.step.side_effect = interrupt
+        with patch("keisei.training.telemetry.update_heartbeat", record_writer):
+            with pytest.raises(RuntimeError, match="interrupted"):
+                loop.run(num_epochs=1, steps_per_epoch=2)
 
-    def test_snapshot_db_error_does_not_crash(self, tmp_path):
-        """A transient DB error in _maybe_write_snapshots must not crash the loop."""
-        config = _make_config(tmp_path)
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-        loop.moves_per_minute = 60
-        loop._last_snapshot_time = time.monotonic() - 120.0
-
-        # Give the vecenv spectator data so we reach the DB write
-        mock_env.get_spectator_data.return_value = [
-            {"board": [], "hands": {}, "ply": 1, "is_over": False},
-        ]
-
-        with patch(
-            "keisei.training.katago_loop.write_game_snapshots",
-            side_effect=OSError("disk full"),
-        ):
-            # Should NOT raise — error is caught and logged
-            loop._maybe_write_snapshots()
+        state = read_training_state(loop.db_path)
+        assert (state["current_epoch"], state["current_step"], state["phase"]) == (0, 1, "rollout")
+        assert len(writers) == 1 and not next(iter(writers)).is_alive()
 
 
 class TestValueCategoryNoLeague:
@@ -502,27 +480,17 @@ class TestSwallowedExceptions:
 
         assert loop.global_step == 4  # both epochs completed
 
-    def test_update_training_progress_failure_continues(self, tmp_path):
-        """If update_training_progress raises mid-epoch, training continues."""
+    def test_failed_checkpoint_pointer_preserves_epoch_summary(self, tmp_path):
         config = _make_config(tmp_path)
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        call_count = [0]
-        original_fn = update_training_progress
-
-        def failing_update(*args, **kwargs):
-            call_count[0] += 1
-            # Fail on the post-epoch call (not heartbeat calls)
-            if len(args) >= 3 or "step" in kwargs:
-                raise RuntimeError("progress update failed")
-            return original_fn(*args, **kwargs)
+        config = dataclasses.replace(config, training=dataclasses.replace(config.training, checkpoint_interval=1))
+        loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
 
         with patch("keisei.training.katago_loop.update_training_progress",
                    side_effect=RuntimeError("progress update failed")):
             loop.run(num_epochs=2, steps_per_epoch=2)
 
-        assert loop.global_step == 4
+        state = read_training_state(loop.db_path)
+        assert (state["current_epoch"], state["current_step"], state["checkpoint_path"]) == (2, 4, None)
 
     def test_checkpoint_save_failure_continues(self, tmp_path):
         """If save_checkpoint raises, training should continue past the checkpoint epoch."""
@@ -557,8 +525,6 @@ class TestDDPDBInit:
             mock_init.assert_not_called()
 
     def test_main_rank_initializes_training_state(self, tmp_path):
-        from keisei.db import read_training_state
-
         ctx = DistributedContext(rank=0, local_rank=0, world_size=1, is_distributed=False)
         config = _make_config(tmp_path)
         KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv(), dist_ctx=ctx)

@@ -17,7 +17,7 @@ from typing import Any
 
 from keisei.db import (
     read_all_game_features,
-    write_style_profile,
+    write_style_profiles,
 )
 
 logger = logging.getLogger(__name__)
@@ -282,9 +282,9 @@ class StyleProfiler:
         # Compute league-wide percentiles
         all_percentiles = self._compute_percentiles(all_metrics)
 
-        # Classify and write profiles
+        # Classify the whole league before publishing the new percentiles.
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        written = 0
+        profiles: list[dict[str, Any]] = []
         for cid, metrics in all_metrics.items():
             percentiles = all_percentiles.get(cid, {})
             game_count = len(by_checkpoint[cid])
@@ -298,7 +298,7 @@ class StyleProfiler:
                 primary_style, secondary_traits = _assign_labels(percentiles)
                 commentary = _generate_commentary(metrics, percentiles)
 
-            write_style_profile(self.db_path, {
+            profiles.append({
                 "checkpoint_id": cid,
                 "recomputed_at": now,
                 "profile_status": status,
@@ -309,13 +309,13 @@ class StyleProfiler:
                 "secondary_traits": secondary_traits,
                 "commentary": commentary,
             })
-            written += 1
 
+        write_style_profiles(self.db_path, profiles)
         logger.info(
             "Style profiles recomputed: %d checkpoints (%d total game rows)",
-            written, len(all_features),
+            len(profiles), len(all_features),
         )
-        return written
+        return len(profiles)
 
     def _aggregate_features(
         self, rows: list[dict[str, Any]]

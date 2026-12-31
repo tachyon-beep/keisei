@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from typing import Any
 
-from keisei.db._connection import _connect
+from keisei.db._connection import _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS style_profiles (
@@ -25,9 +26,31 @@ CREATE TABLE IF NOT EXISTS style_profiles (
 
 def write_style_profile(db_path: str, profile: dict[str, Any]) -> None:
     """Upsert a single checkpoint style profile."""
-    conn = _connect(db_path)
-    try:
-        conn.execute(
+    write_style_profiles(db_path, [profile])
+
+
+def write_style_profiles(db_path: str, profiles: list[dict[str, Any]]) -> None:
+    """Publish a complete batch atomically, encoding JSON before reserving the writer."""
+    if not profiles:
+        return
+
+    rows = [
+        (
+            profile["checkpoint_id"],
+            profile["recomputed_at"],
+            profile["profile_status"],
+            profile["games_sampled"],
+            json.dumps(profile.get("raw_metrics", {})),
+            json.dumps(profile.get("percentiles", {})),
+            profile.get("primary_style"),
+            json.dumps(profile.get("secondary_traits", [])),
+            json.dumps(profile.get("commentary", [])),
+        )
+        for profile in profiles
+    ]
+    with closing(_connect(db_path)) as conn, conn:
+        _begin_write(conn, "write_style_profiles")
+        conn.executemany(
             """INSERT INTO style_profiles
                (checkpoint_id, recomputed_at, profile_status, games_sampled,
                 raw_metrics_json, percentile_json, primary_style,
@@ -44,21 +67,8 @@ def write_style_profile(db_path: str, profile: dict[str, Any]) -> None:
                  secondary_traits = excluded.secondary_traits,
                  commentary_json  = excluded.commentary_json,
                  updated_at       = excluded.updated_at""",
-            (
-                profile["checkpoint_id"],
-                profile["recomputed_at"],
-                profile["profile_status"],
-                profile["games_sampled"],
-                json.dumps(profile.get("raw_metrics", {})),
-                json.dumps(profile.get("percentiles", {})),
-                profile.get("primary_style"),
-                json.dumps(profile.get("secondary_traits", [])),
-                json.dumps(profile.get("commentary", [])),
-            ),
+            rows,
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def read_style_profiles(db_path: str) -> list[dict[str, Any]]:

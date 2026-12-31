@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from keisei.db._connection import _connect
+from keisei.db._connection import _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS game_features (
@@ -51,10 +51,9 @@ def write_game_features(db_path: str, features: list[dict[str, Any]]) -> None:
         return
     conn = _connect(db_path)
     try:
-        conn.execute("BEGIN")
-        for f in features:
-            conn.execute(
-                """INSERT INTO game_features
+        _begin_write(conn, "tournament game features", attempts=3)
+        conn.executemany(
+            """INSERT INTO game_features
                    (checkpoint_id, opponent_id, epoch, side, result, total_plies,
                     first_action, opening_seq_3, opening_seq_6,
                     rook_moved_ply, king_displacement_20,
@@ -64,6 +63,7 @@ def write_game_features(db_path: str, features: list[dict[str, Any]]) -> None:
                     rook_moves_in_20, king_moves_in_30, num_repetitions,
                     termination_reason)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
                 (
                     f["checkpoint_id"], f["opponent_id"], f["epoch"],
                     f["side"], f["result"], f["total_plies"],
@@ -76,8 +76,10 @@ def write_game_features(db_path: str, features: list[dict[str, Any]]) -> None:
                     f.get("rook_moves_in_20", 0), f.get("king_moves_in_30", 0),
                     f.get("num_repetitions", 0),
                     f.get("termination_reason", 0),
-                ),
-            )
+                )
+                for f in features
+            ),
+        )
         conn.commit()
     finally:
         conn.close()

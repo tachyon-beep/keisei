@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from keisei.db._connection import _connect
+from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_write, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS game_snapshots (
@@ -28,36 +28,29 @@ CREATE TABLE IF NOT EXISTS game_snapshots (
 
 
 def write_game_snapshots(db_path: str, snapshots: list[dict[str, Any]]) -> None:
-    conn = _connect(db_path)
+    if not snapshots:
+        return
+    # Resolve defaults and prepare the whole batch before reserving the writer.
+    rows = [
+        (
+            snap["game_id"], snap["board_json"], snap["hands_json"], snap["current_player"],
+            snap["ply"], snap["is_over"], snap["result"], snap["sfen"], snap["in_check"],
+            snap["move_history_json"], snap.get("value_estimate", 0.0), snap.get("game_type", "live"),
+            snap.get("demo_slot"), snap.get("opponent_id"),
+        )
+        for snap in snapshots
+    ]
+    conn = _connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
     try:
-        conn.execute("BEGIN")
-        for snap in snapshots:
-            conn.execute(
-                """INSERT OR REPLACE INTO game_snapshots
-                   (game_id, board_json, hands_json, current_player, ply,
-                    is_over, result, sfen, in_check, move_history_json,
-                    value_estimate, game_type, demo_slot, opponent_id, updated_at)
-                   VALUES (:game_id, :board_json, :hands_json, :current_player,
-                    :ply, :is_over, :result, :sfen, :in_check, :move_history_json,
-                    :value_estimate, :game_type, :demo_slot, :opponent_id,
-                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
-                {
-                    "game_id": snap["game_id"],
-                    "board_json": snap["board_json"],
-                    "hands_json": snap["hands_json"],
-                    "current_player": snap["current_player"],
-                    "ply": snap["ply"],
-                    "is_over": snap["is_over"],
-                    "result": snap["result"],
-                    "sfen": snap["sfen"],
-                    "in_check": snap["in_check"],
-                    "move_history_json": snap["move_history_json"],
-                    "value_estimate": snap.get("value_estimate", 0.0),
-                    "game_type": snap.get("game_type", "live"),
-                    "demo_slot": snap.get("demo_slot"),
-                    "opponent_id": snap.get("opponent_id"),
-                },
-            )
+        _begin_write(conn, "write_game_snapshots")
+        conn.executemany(
+            """INSERT OR REPLACE INTO game_snapshots
+               (game_id, board_json, hands_json, current_player, ply,
+                is_over, result, sfen, in_check, move_history_json,
+                value_estimate, game_type, demo_slot, opponent_id, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
+            rows,
+        )
         conn.commit()
     finally:
         conn.close()

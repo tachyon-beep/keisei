@@ -9,16 +9,19 @@ import random
 import shutil
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Generator, cast
 
 import torch
 
+from keisei.db._connection import TELEMETRY_BUSY_TIMEOUT_MS, _begin_write, _connect
 from keisei.training.model_registry import build_model
 
 logger = logging.getLogger(__name__)
@@ -433,7 +436,7 @@ class OpponentStore:
     # ------------------------------------------------------------------
 
     @contextmanager
-    def transaction(self, *, immediate: bool = False) -> Generator[None, None, None]:
+    def transaction(self, *, immediate: bool = False, operation: str = "league update") -> Generator[None, None, None]:
         """Atomic multi-operation context. Holds lock, defers commit.
 
         Supports nesting: only the outermost transaction commits/rollbacks.
@@ -454,10 +457,22 @@ class OpponentStore:
             is_outermost = self._transaction_depth == 1
             try:
                 if is_outermost and immediate:
-                    self._conn.execute("BEGIN IMMEDIATE")
+                    # A busy reservation can be retried before reading any Elo.
+                    # Never replay the body, filesystem changes or commit.
+                    _begin_write(self._conn, operation, attempts=8)
+                    acquired = time.monotonic()
                 yield
                 if is_outermost:
+                    if immediate:
+                        committing = time.monotonic()
                     self._conn.commit()
+                    if immediate:
+                        finished = time.monotonic()
+                        if finished - acquired >= 0.25:
+                            logger.info(
+                                "Slow SQLite transaction: operation=%s body=%.3fs commit=%.3fs",
+                                operation, committing - acquired, finished - committing,
+                            )
                     self._finalize_fs_ops()
             except Exception:
                 if is_outermost:
@@ -535,8 +550,18 @@ class OpponentStore:
     ) -> OpponentEntry:
         """Save a checkpoint snapshot and add it to the store."""
         raw_model: torch.nn.Module = model.module if hasattr(model, "module") else model  # type: ignore[assignment]
+        # A regular learner snapshot must not hold SQLite's writer during a
+        # device transfer or checkpoint serialization. Stage on the same
+        # filesystem, then atomically publish under the assigned entry ID.
+        with TemporaryDirectory(dir=self.league_dir) as staging:
+            weights = Path(staging) / "weights.pt"
+            torch.save(raw_model.state_dict(), weights)
+            return self._publish_entry(weights, architecture, model_params, epoch, role)
 
-        with self.transaction():
+    def _publish_entry(
+        self, weights: Path, architecture: str, model_params: dict[str, Any], epoch: int, role: Role,
+    ) -> OpponentEntry:
+        with self.transaction(immediate=True, operation="publish league snapshot"):
             existing_names = self._all_display_names_unlocked()
             entry_count = self._entry_count_unlocked()
             display_name = _generate_display_name(epoch, existing_names, entry_count)
@@ -558,9 +583,7 @@ class OpponentStore:
             entry_dir = self._entry_dir(entry_id)
             entry_dir.mkdir(parents=True, exist_ok=True)
             ckpt_path = entry_dir / "weights.pt"
-            tmp_path = Path(str(ckpt_path) + ".tmp")
-            torch.save(raw_model.state_dict(), tmp_path)
-            tmp_path.rename(ckpt_path)
+            weights.replace(ckpt_path)
             self._register_pending_file(ckpt_path)
 
             try:
@@ -1007,30 +1030,16 @@ class OpponentStore:
 
         Uses BEGIN IMMEDIATE to serialize writers under WAL mode.
         """
-        conn = self._conn
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
+        with self.transaction(immediate=True, operation="atomic Elo"):
+            row = self._conn.execute(
                 "SELECT elo_rating FROM league_entries WHERE id = ?",
                 (entry_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"No league entry with id={entry_id}")
-            old_elo = row["elo_rating"]
-            new_elo = compute(old_elo)
-            conn.execute(
-                "UPDATE league_entries SET elo_rating = ? WHERE id = ?",
-                (new_elo, entry_id),
-            )
-            conn.execute(
-                "INSERT INTO elo_history (entry_id, epoch, elo_rating) VALUES (?, ?, ?)",
-                (entry_id, epoch, new_elo),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        return new_elo
+            new_elo = compute(row["elo_rating"])
+            self.update_elo(entry_id, new_elo, epoch=epoch)
+            return new_elo
 
     def carry_forward_elo(self, epoch: int) -> None:
         """Write elo_history entries for all active entries at the given epoch.
@@ -1043,8 +1052,11 @@ class OpponentStore:
         owns that field.  This method only fills elo_history gaps so the
         chart shows continuous lines.
         """
-        with self.transaction():
-            self._conn.execute(
+        # Give chart maintenance a short budget without changing the rating
+        # connection's timeout or delaying the next rollout behind a busy writer.
+        with closing(_connect(self.db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)) as conn, conn:
+            _begin_write(conn, "Elo chart")
+            conn.execute(
                 """INSERT INTO elo_history (entry_id, epoch, elo_rating)
                    SELECT id, ?, elo_rating
                    FROM league_entries

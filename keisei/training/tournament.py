@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
 
-from keisei.training.concurrent_matches import ConcurrentMatchPool, RoundStats
+from keisei.db import write_game_features
+from keisei.training.concurrent_matches import ConcurrentMatchPool, MatchResult, RoundStats
 from keisei.training.dynamic_trainer import DynamicTrainer
 
 if TYPE_CHECKING:
@@ -48,6 +50,22 @@ def majority_wins_result(a_wins: int, b_wins: int, draws: int) -> float:
     elif b_wins > a_wins:
         return 0.0
     return 0.5
+
+
+def publish_match_features(db_path: str, recorded: Iterable[tuple[MatchResult, int]]) -> None:
+    """Append a batch after rating commit, using each pairing's scheduled epoch."""
+    try:
+        rows = []
+        for result, epoch in recorded:
+            if result.feature_tracker is None:
+                continue
+            for feature in result.feature_tracker.completed_rows:
+                row = feature.to_dict()
+                row["epoch"] = epoch
+                rows.append(row)
+        write_game_features(db_path, rows)
+    except Exception:
+        logger.warning("Failed to write game features", exc_info=True)
 
 
 class LeagueTournament:
@@ -312,7 +330,7 @@ class LeagueTournament:
 
         # The trainer can refresh display slots to include the current epoch.
         # Capture the strictly earlier benchmark slots before releasing the writer.
-        with self.store.transaction(immediate=True):
+        with self.store.transaction(immediate=True, operation="historical selection"):
             self.historical_library.refresh(epoch, prior_only=True)
             slots = self.historical_library.get_slots()
         learner_entry = self.store.get_entry(learner_id)
@@ -328,17 +346,6 @@ class LeagueTournament:
             write_tournament_stats(self.store.db_path, stats)
         except Exception:
             logger.warning("Failed to write tournament stats", exc_info=True)
-
-    def _write_game_features(self, tracker: GameFeatureTracker) -> None:
-        """Persist completed game feature rows to DB."""
-        if not tracker.completed_rows:
-            return
-        try:
-            from keisei.db import write_game_features
-            rows = [r.to_dict() for r in tracker.completed_rows]
-            write_game_features(self.store.db_path, rows)
-        except Exception:
-            logger.warning("Failed to write game features", exc_info=True)
 
     # ── Trainability ──────────────────────────────────────────
 
@@ -375,7 +382,7 @@ class LeagueTournament:
         """
         # Reserve the writer before rating reads so other workers cannot
         # publish a result computed from the same stale ratings.
-        with self.store.transaction(immediate=True):
+        with self.store.transaction(immediate=True, operation="tournament result"):
             current_a = self.store.get_entry(entry_a_id)
             current_b = self.store.get_entry(entry_b_id)
             if current_a is None or current_b is None:
@@ -514,16 +521,7 @@ class LeagueTournament:
             trainable_fn=self._is_trainable_match if self.dynamic_trainer else None,
             epoch=epoch,
         )
-        self._write_tournament_stats(round_stats)
-        logger.info(
-            "Concurrent round stats: %d/%d pairings completed, %d total games, %.1fs",
-            round_stats.pairings_completed, round_stats.pairings_requested,
-            round_stats.total_games, round_stats.round_duration_s,
-        )
-        # Write game features from all completed matches
-        for result in results:
-            if result.feature_tracker is not None:
-                self._write_game_features(result.feature_tracker)
+        committed: list[tuple[MatchResult, int]] = []
         recorded_ids: set[int] = set()
         for result in results:
             total = result.a_wins + result.b_wins + result.draws
@@ -540,6 +538,7 @@ class LeagueTournament:
                     rollout=result.rollout,
                 )
                 if recorded:
+                    committed.append((result, epoch))
                     recorded_ids.add(result.entry_a.id)
                     recorded_ids.add(result.entry_b.id)
             except Exception:
@@ -547,6 +546,16 @@ class LeagueTournament:
                     "Failed to process result: %s vs %s",
                     result.entry_a.display_name, result.entry_b.display_name,
                 )
+
+        round_stats.pairings_completed = len(committed)
+        round_stats.total_games = sum(r.a_wins + r.b_wins + r.draws for r, _ in committed)
+        self._write_tournament_stats(round_stats)
+        publish_match_features(self.store.db_path, committed)
+        logger.info(
+            "Concurrent round recorded: %d/%d pairings, %d games (simulation %.1fs)",
+            round_stats.pairings_completed, round_stats.pairings_requested,
+            round_stats.total_games, round_stats.round_duration_s,
+        )
 
         # Post-round: log which entries still have 0 games
         all_entry_ids = {e.id for p in pairings for e in p}
@@ -661,7 +670,10 @@ class LeagueTournament:
                 collect_rollout=collect_rollout,
                 feature_tracker=tracker,
             )
-            self._write_game_features(tracker)
+            try:
+                write_game_features(self.store.db_path, [row.to_dict() for row in tracker.completed_rows])
+            except Exception:
+                logger.warning("Failed to write game features", exc_info=True)
             return outcome
         finally:
             release_models(*loaded, device_type=self.device.type)

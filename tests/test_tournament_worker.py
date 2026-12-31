@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import threading
 from contextlib import closing
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -18,12 +20,14 @@ from keisei.db import _connect, init_db, read_tournament_stats
 from keisei.db.tournament_queue import (
     claim_next_gauntlet,
     claim_next_pairing,
+    claim_next_pairings_batch,
     enqueue_gauntlet,
     enqueue_pairings,
     get_round_status,
     write_worker_heartbeat,
 )
 from keisei.training.concurrent_matches import MatchResult, RoundStats
+from keisei.training.game_feature_tracker import NO_CAPTURE, GameFeatureTracker
 from keisei.training.opponent_store import OpponentEntry, OpponentStore
 from keisei.training.tournament_runner import TournamentWorker
 
@@ -160,6 +164,102 @@ def _make_worker(
 
 
 class TestBatchedLoop:
+    def test_busy_reservation_rates_once_using_latest_committed_elo(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        pool = _FakePool(concurrency)
+        worker = _make_worker(db, league_dir, concurrency, pool=pool)
+        claim = claim_next_pairing(db, worker_id=worker.worker_id)
+        assert claim is not None
+        with worker.store, closing(_connect(db)) as competing:
+            competing.execute("UPDATE league_entries SET elo_rating=1200 WHERE id=?", (a,))
+            conn = worker.store._conn
+            conn.execute("PRAGMA busy_timeout=0")
+            attempts = 0
+
+            def release_after_conflict(statement: str) -> None:
+                nonlocal attempts
+                if statement == "BEGIN IMMEDIATE":
+                    attempts += 1
+                    if attempts == 2:
+                        competing.commit()
+
+            conn.set_trace_callback(release_after_conflict)
+            worker._play_batch(None, [claim])
+            assert get_round_status(db, 1) == {"done": 1}
+            assert len(pool.run_round_calls) == 1
+            assert worker.store.get_entry(a).elo_rating > 1200
+            assert worker.store.get_entry(a).games_played == 3
+            assert conn.execute("SELECT COUNT(*) FROM league_results").fetchone()[0] == 1
+
+    def test_exhausted_reservation_returns_unrated_claim_for_replay(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        worker = _make_worker(db, league_dir, concurrency)
+        claim = claim_next_pairing(db, worker_id=worker.worker_id)
+        assert claim is not None
+        with worker.store, closing(_connect(db)) as competing:
+            competing.execute("BEGIN IMMEDIATE")
+            worker.store._conn.execute("PRAGMA busy_timeout=0")
+            monkeypatch.setattr("keisei.db._connection._jitter.uniform", lambda lo, hi: 0)
+
+            def open_queue(path: str) -> sqlite3.Connection:
+                # The competing writer outlives the rating budget, not cleanup.
+                competing.commit()
+                return _connect(path)
+
+            monkeypatch.setattr("keisei.db.tournament_queue._connect", open_queue)
+            worker._play_batch(None, [claim])
+            assert get_round_status(db, 1) == {"pending": 1}
+            assert worker.store.get_entry(a).games_played == 0
+            assert competing.execute("SELECT COUNT(*) FROM league_results").fetchone()[0] == 0
+            reclaimed = claim_next_pairing(db, worker_id="other")
+            assert reclaimed is not None and reclaimed.id == claim.id
+
+    def test_rejected_middle_pairing_preserves_neighbors_ratings_and_features(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        for epoch in (5, 6, 7):
+            enqueue_pairings(db, round_id=epoch, epoch=epoch, pairings=[(a, b, 1)])
+        worker = _make_worker(db, league_dir, concurrency)
+        claims = claim_next_pairings_batch(
+            db, worker_id=worker.worker_id, limit=3, current_epoch=20, max_staleness_epochs=50,
+        )
+        with worker.store:
+            conn = worker.store._conn
+            conn.execute(
+                "CREATE TRIGGER fail_middle BEFORE INSERT ON league_results WHEN NEW.epoch = 6 "
+                "BEGIN SELECT RAISE(ABORT, 'result rejected'); END"
+            )
+            pairings = [(worker.store.get_entry(a), worker.store.get_entry(b)) for _ in claims]
+            results = []
+            for first, second in pairings:
+                tracker = GameFeatureTracker(1, a, b, epoch=20)
+                tracker.record_step(
+                    actions=np.array([0]), captured_piece=np.array([NO_CAPTURE]),
+                    termination_reason=np.array([1]), ply_count=np.array([1]),
+                    pre_step_players=np.array([0]), terminated=np.array([True]),
+                    truncated=np.array([False]), rewards=np.array([1.0]),
+                )
+                results.append(MatchResult(first, second, 1, 0, 0, None, tracker))
+            stats = RoundStats(pairings_requested=3, pairings_completed=3, total_games=3)
+            worker._record_results(results, pairings, claims, stats)
+            assert [get_round_status(db, r) for r in (5, 6, 7)] == [{"done": 1}, {"failed": 1}, {"done": 1}]
+            assert worker.store.get_entry(a).games_played == 2
+            ratings = conn.execute("SELECT epoch, elo_before_a, elo_after_a FROM league_results ORDER BY id").fetchall()
+            assert [row[0] for row in ratings] == [5, 7]
+            assert ratings[1][1] == ratings[0][2]
+            assert [r[0] for r in conn.execute("SELECT epoch FROM game_features ORDER BY id")] == [5, 5, 7, 7]
+            published = read_tournament_stats(db)
+            assert published is not None
+            assert (published["pairings_completed"], published["total_games"]) == (2, 2)
+            assert published["sidecar"]["completed_rounds"] == 2
+
     def test_claims_batch_and_runs_round_once(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
     ) -> None:
