@@ -152,18 +152,13 @@ def test_play_batch_rollout_has_correct_perspective():
     _, _, _, rollout = result
     perspective = rollout.perspective
 
-    # MockVecEnv starts current_player=0 and alternates each step.
-    # Perspective is captured BEFORE step, so:
-    # ply 0: current_players=0 (init), ply 1: current_players=1 (after step flips), etc.
+    # Opposite colours in the two lanes, with both changing entry each ply.
     for ply in range(perspective.shape[0]):
-        expected = ply % 2
-        assert (perspective[ply] == expected).all(), (
-            f"Ply {ply}: expected all {expected}, got {perspective[ply]}"
-        )
+        assert perspective[ply].tolist() == [ply % 2, 1 - ply % 2]
 
 
 def test_play_batch_perspective_captured_before_step():
-    """Perspective at ply 0 reflects the INITIAL current_players (before first step)."""
+    """The first actions belong to the entries assigned Black before the step."""
     vecenv = MockVecEnv(num_envs=2, end_ply=3)
     model_a = _MockModel()
     model_b = _MockModel()
@@ -177,11 +172,7 @@ def test_play_batch_perspective_captured_before_step():
     )
     _, _, _, rollout = result
 
-    # current_players is initialized to zeros before the loop.
-    # Perspective should capture this BEFORE the first step() call.
-    assert (rollout.perspective[0] == 0).all(), (
-        f"First perspective should be 0 (initial), got {rollout.perspective[0]}"
-    )
+    assert rollout.perspective[0].tolist() == [0, 1]
 
 
 def test_play_match_collects_rollout():

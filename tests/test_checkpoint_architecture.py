@@ -30,6 +30,9 @@ def test_save_with_architecture_metadata(model):
         save_checkpoint(path, model, optimizer, 10, 100, architecture="se_resnet")
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
         assert ckpt["architecture"] == "se_resnet"
+        restored = SEResNetModel(SEResNetParams(**ckpt["model_params"]))
+        restored.load_state_dict(ckpt["model_state_dict"])
+        assert restored.params == model.params
 
 
 def test_load_with_architecture_check(model):

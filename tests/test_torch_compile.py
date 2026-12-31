@@ -193,13 +193,14 @@ class TestUpdateCompile:
             "operating on the wrong parameter set"
         )
 
-    def test_update_preserves_eval_normalization_and_affine_gradients(self):
+    def test_update_refreshes_normalization_only_after_optimization(self):
         model = _small_model()
         ppo = KataGoPPOAlgorithm(KataGoPPOParams(compile_mode="default", batch_size=4), model)
         before = model.input_bn.running_mean.clone()
         ppo.update(_filled_buffer(), torch.randn(4))
         assert not model.training
-        assert torch.equal(before, model.input_bn.running_mean)
+        assert not torch.equal(before, model.input_bn.running_mean)
+        assert model.input_bn.num_batches_tracked.item() == 1
         assert model.input_bn.weight.grad is not None
         assert model.input_bn.weight.grad.abs().sum() > 0
 

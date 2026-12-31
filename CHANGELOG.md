@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `keisei-prepare-sl` now replays CSA and SFEN games with the native engine. Rebuild `shogi-gym` and regenerate old placeholder datasets before training.
+- Historical checkpoint benchmarks in sidecar tournaments and reproducible head-to-head evaluation with checkpoint dimensions, confidence intervals and separate truncation counts.
+- Training diagnostics for W/D/L accuracy, calibration and loss, material loss, label coverage, entropy coefficient, approximate KL, clipping and explained variance.
+- League rotations now preserve Adam and entropy decay. PPO refreshes BatchNorm statistics between updates, not during likelihood comparisons. Tournament pairings start fresh games and alternate colors across the requested game count.
 - **Spectator navigation and accessibility** — share league entries and saved
   match positions with reloadable root-query links; inspect a textual board
   position, use scoped replay shortcuts, and opt into move announcements.

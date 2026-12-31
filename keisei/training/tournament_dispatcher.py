@@ -3,9 +3,9 @@
 Generates round-robin pairings from the league pool and enqueues them
 into the ``tournament_pairing_queue`` table for worker processes to
 claim.  Lives inside the training process; called once per epoch
-boundary with an adaptive queue-depth gate (only enqueues when the
-queue has room).  Owns ``MatchScheduler`` and ``PriorityScorer`` —
-workers never touch these.
+boundary. Scheduled historical benchmarks have a separate queue, so
+ordinary round-robin backpressure cannot drop an evaluation interval.
+Owns ``MatchScheduler`` and ``PriorityScorer`` — workers never touch these.
 """
 
 from __future__ import annotations
@@ -14,11 +14,17 @@ import logging
 from typing import TYPE_CHECKING
 
 from keisei.db import _connect
-from keisei.db.tournament_queue import enqueue_pairings, get_round_status
+from keisei.db.tournament_queue import enqueue_gauntlet, enqueue_pairings, gauntlet_scheduled, get_round_status
+from keisei.training.historical_gauntlet import is_gauntlet_due
+from keisei.training.opponent_store import Role
 
 if TYPE_CHECKING:
+    from torch.nn import Module
+
+    from keisei.config import GauntletConfig
+    from keisei.training.historical_library import HistoricalLibrary
     from keisei.training.match_scheduler import MatchScheduler
-    from keisei.training.opponent_store import OpponentStore
+    from keisei.training.opponent_store import OpponentEntry, OpponentStore
     from keisei.training.priority_scorer import PriorityScorer
 
 logger = logging.getLogger(__name__)
@@ -36,6 +42,8 @@ class TournamentDispatcher:
         min_pool_size: int = 3,
         priority_scorer: PriorityScorer | None = None,
         recompute_profiles_every: int = 5,
+        gauntlet_config: GauntletConfig | None = None,
+        historical_library: HistoricalLibrary | None = None,
     ) -> None:
         self.store = store
         self.scheduler = scheduler
@@ -44,6 +52,51 @@ class TournamentDispatcher:
         self.priority_scorer = priority_scorer
         self.recompute_profiles_every = recompute_profiles_every
         self._round_counter = 0
+        self.gauntlet_config = gauntlet_config
+        self.historical_library = historical_library
+
+    def enqueue_gauntlet_if_due(
+        self, *, epoch: int, learner_snapshot: OpponentEntry | None,
+        model: Module, architecture: str, model_params: dict[str, object],
+    ) -> bool:
+        """Publish one benchmark for this completed epoch, independent of ordinary rounds."""
+        config = self.gauntlet_config
+        library = self.historical_library
+        if config is None or not is_gauntlet_due(config, epoch):
+            return False
+        if library is None or not library.config.enabled:
+            return False
+        if epoch < library.config.min_epoch_for_selection:
+            logger.info("Gauntlet deferred: historical selection not enabled yet at epoch %d", epoch)
+            return False
+
+        # Use the store's transaction connection so a worker can never see a
+        # partial schedule or a checkpoint without its corresponding queue row.
+        with self.store.transaction(immediate=True):
+            conn = self.store._conn
+            if gauntlet_scheduled(conn, epoch):
+                return False
+            library.refresh(epoch, prior_only=True)
+            if not any(slot.entry_id is not None for slot in library.get_slots()):
+                logger.warning("Gauntlet skipped: no earlier frozen checkpoints at epoch %d", epoch)
+                return False
+
+            if (learner_snapshot is None or learner_snapshot.created_epoch != epoch
+                    or learner_snapshot.role == Role.DYNAMIC):
+                # Between rotations/snapshots the live model differs from the
+                # learner ID in training_state. Freeze it without admitting a
+                # new opponent or displacing any active league member.
+                learner_snapshot = self.store.add_entry(
+                    model, architecture, model_params, epoch, role=Role.RECENT_FIXED,
+                )
+                self.store.retire_entry(learner_snapshot.id, "historical gauntlet snapshot")
+            enqueue_gauntlet(
+                conn, epoch=epoch, learner_entry_id=learner_snapshot.id,
+                games_per_matchup=config.games_per_matchup, num_slots=library.config.slots,
+            )
+
+        logger.info("Dispatched historical gauntlet for epoch %d, learner %d", epoch, learner_snapshot.id)
+        return True
 
     def _next_round_id(self) -> int:
         """Monotonically increasing round ID derived from the DB."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -73,6 +74,9 @@ def save_checkpoint(
         data["rng_states"]["torch_cuda"] = torch.cuda.get_rng_state()
     if architecture is not None:
         data["architecture"] = architecture
+    params = getattr(model, "params", None)
+    if is_dataclass(params) and not isinstance(params, type):
+        data["model_params"] = asdict(params)
     if scheduler is not None:
         data["scheduler_state_dict"] = scheduler.state_dict()
     if grad_scaler is not None:

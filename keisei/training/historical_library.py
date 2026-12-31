@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 
 from keisei.config import HistoricalLibraryConfig
-from keisei.training.opponent_store import EntryStatus, OpponentEntry, OpponentStore
+from keisei.training.opponent_store import EntryStatus, OpponentEntry, OpponentStore, Role
 
 logger = logging.getLogger(__name__)
 
@@ -39,14 +39,16 @@ class HistoricalLibrary:
 
     def is_due_for_refresh(self, epoch: int) -> bool:
         """True if epoch aligns with the refresh interval."""
-        if epoch < self.config.min_epoch_for_selection:
+        if not self.config.enabled or epoch < self.config.min_epoch_for_selection:
             return False
         return epoch % self.config.refresh_interval_epochs == 0
 
-    def refresh(self, current_epoch: int) -> None:
-        """Recompute log-spaced targets and snap to nearest archived checkpoints."""
+    def refresh(self, current_epoch: int, *, prior_only: bool = False) -> None:
+        """Snap targets to frozen checkpoints, optionally strictly before the learner."""
+        if not self.config.enabled:
+            return
         targets = self._compute_targets(current_epoch, num_slots=self.config.slots)
-        candidates = self._get_candidates()
+        candidates = self._get_candidates(before_epoch=current_epoch if prior_only else None)
 
         if not candidates:
             for i in range(self.config.slots):
@@ -152,6 +154,8 @@ class HistoricalLibrary:
 
         Filters out stale DB rows from prior configs with more slots.
         """
+        if not self.config.enabled:
+            return []
         raw_slots = self.store.get_historical_slots()
         result: list[HistoricalSlot] = []
         for row in raw_slots:
@@ -192,13 +196,13 @@ class HistoricalLibrary:
             for i in range(num_slots)
         ]
 
-    def _get_candidates(self) -> list[OpponentEntry]:
-        """Get all entries that could serve as historical milestones.
-
-        Prefers retired/archived entries (stable), but includes active
-        entries if not enough stable ones exist.
-        """
-        entries = self.store.list_all_entries()
+    def _get_candidates(self, *, before_epoch: int | None) -> list[OpponentEntry]:
+        """Active Dynamic weights can change between selection and evaluation."""
+        entries = [
+            e for e in self.store.list_all_entries()
+            if (before_epoch is None or e.created_epoch < before_epoch)
+            and not (e.status == EntryStatus.ACTIVE and e.role == Role.DYNAMIC)
+        ]
 
         # Sort: prefer retired/archived (stable) over active.
         # All entries are OpponentEntry instances from list_all_entries() and

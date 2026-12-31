@@ -34,8 +34,8 @@ class MockVecEnv:
             legal_masks=np.ones((self.num_envs, 11259), dtype=bool),
         )
 
-    def step(self, actions: np.ndarray) -> SimpleNamespace:
-        self._ply += 1
+    def step(self, actions: np.ndarray, active_mask: list[bool] | None = None) -> SimpleNamespace:
+        self._ply += 1 if active_mask is None else np.asarray(active_mask)
         terminated = self._ply >= self.terminate_after
         rewards = np.where(terminated, 1.0, 0.0).astype(np.float32)
         self._ply[terminated] = 0
@@ -296,7 +296,7 @@ class TestAssignPairing:
         assert slot.model_b is None
 
     def test_model_b_failure_cleans_up_model_a(self) -> None:
-        """If model_b fails, model_a must be moved to CPU and slot stays inactive."""
+        """A failed load must leave no partially initialized slot."""
         pool = _make_pool()
         slot = _MatchSlot(index=0, env_start=0, env_end=2)
 
@@ -375,7 +375,7 @@ class TestAssignPairing:
 
 class TestRunRound:
     def test_processes_all_pairings(self) -> None:
-        """2 parallel slots, 2 pairings -> 2 results, each with >= 4 games."""
+        """Each pairing gets exactly four games, with both colours represented."""
         pool = _make_pool(parallel_matches=2, envs_per_match=2, total_envs=4)
         vecenv = MockVecEnv(num_envs=4, terminate_after=3)
         entries = [_make_entry(i) for i in range(4)]
@@ -396,7 +396,8 @@ class TestRunRound:
         for r in results:
             assert isinstance(r, MatchResult)
             total_games = r.a_wins + r.b_wins + r.draws
-            assert total_games >= 4
+            assert total_games == 4
+            assert r.a_wins == r.b_wins == 2
 
     def test_more_pairings_than_parallel_slots(self) -> None:
         """1 slot, 3 pairings -> 3 results in correct order with games completed."""
@@ -428,7 +429,7 @@ class TestRunRound:
         # Each pairing should have completed the target number of games
         for r in results:
             total = r.a_wins + r.b_wins + r.draws
-            assert total >= 4, f"Pairing {r.entry_a.id}v{r.entry_b.id} only completed {total} games"
+            assert total == 4
 
     def test_empty_pairings(self) -> None:
         """[] -> []"""
@@ -643,7 +644,7 @@ class TestRunRoundModelBLoadFailure:
 
 class TestRunRoundPlyCeiling:
     def test_run_round_ply_ceiling_warning(self) -> None:
-        """Very low max_ply should trigger ply ceiling and yield partial results."""
+        """A broken environment must not publish an incomplete match."""
         pool = _make_pool(parallel_matches=1, envs_per_match=2, total_envs=2, max_resident_models=2)
         # terminate_after=100 ensures games don't finish naturally
         vecenv = MockVecEnv(num_envs=2, terminate_after=100)
@@ -659,11 +660,9 @@ class TestRunRoundPlyCeiling:
             games_per_match=1000,  # unreachable
             max_ply=1,  # very low ceiling
         )
-        # Should get a result (partial) due to ply ceiling
-        assert len(results) == 1
-        r = results[0]
-        total = r.a_wins + r.b_wins + r.draws
-        assert total < 1000, "Should not have completed all games"
+        assert results == []
+        assert _stats.total_games == 0
+        assert _stats.total_plies == 2
 
 
 # ---------------------------------------------------------------------------
@@ -716,9 +715,9 @@ class ZeroLegalVecEnv(MockVecEnv):
         self._zero_after_step = zero_after_step
         self._step_count = 0
 
-    def step(self, actions: np.ndarray) -> SimpleNamespace:
+    def step(self, actions: np.ndarray, active_mask: list[bool] | None = None) -> SimpleNamespace:
         self._step_count += 1
-        result = super().step(actions)
+        result = super().step(actions, active_mask)
         if self._step_count >= self._zero_after_step:
             s, e = self._zero_range
             result.legal_masks[s:e] = False
@@ -728,8 +727,8 @@ class ZeroLegalVecEnv(MockVecEnv):
 class TestZeroLegalActionGuard:
     """Guard must prevent NaN without crashing or corrupting other slots."""
 
-    def test_single_slot_zero_legal_completes_without_crash(self) -> None:
-        """Zero legal actions in a single-slot pool should yield a result, not crash."""
+    def test_single_slot_zero_legal_discards_match(self) -> None:
+        """An invalid active lane must not create a completed pairing."""
         pool = _make_pool(parallel_matches=1, envs_per_match=2, total_envs=2, max_resident_models=2)
         vecenv = ZeroLegalVecEnv(num_envs=2, zero_range=(0, 2), zero_after_step=2)
         entries = [_make_entry(i) for i in range(2)]
@@ -743,7 +742,8 @@ class TestZeroLegalActionGuard:
             device="cpu",
             games_per_match=100,
         )
-        assert len(results) == 1
+        assert results == []
+        assert stats.pairings_completed == 0
 
     def test_multi_slot_zero_legal_does_not_skip_other_slots(self) -> None:
         """Zero legal in slot 0 must not prevent slot 1 from completing."""
@@ -766,15 +766,12 @@ class TestZeroLegalActionGuard:
             device="cpu",
             games_per_match=4,
         )
-        # Both slots should produce results
-        assert len(results) == 2
-        # Slot 1 should have completed its games normally
-        slot1_result = results[1]
-        total = slot1_result.a_wins + slot1_result.b_wins + slot1_result.draws
-        assert total >= 4, f"Slot 1 should complete all games, got {total}"
+        assert len(results) == 1
+        assert results[0].entry_a is entries[2]
+        assert stats.total_games == 4
 
-    def test_zero_legal_with_rollout_no_buffer_misalignment(self) -> None:
-        """Rollout buffers must stay aligned when zero-legal fires mid-collection."""
+    def test_zero_legal_after_one_wave_discards_partial_rollout(self) -> None:
+        """Earlier games must not be selected if the rest of the match is invalid."""
         pool = _make_pool(parallel_matches=1, envs_per_match=2, total_envs=2, max_resident_models=2)
         vecenv = ZeroLegalVecEnv(
             num_envs=2, zero_range=(0, 2), zero_after_step=3, terminate_after=2,
@@ -791,15 +788,9 @@ class TestZeroLegalActionGuard:
             games_per_match=100,
             trainable_fn=lambda ea, eb: True,
         )
-        assert len(results) == 1
-        rollout = results[0].rollout
-        if rollout is not None:
-            # All rollout tensors must have the same number of time steps
-            T = rollout.observations.shape[0]
-            assert rollout.actions.shape[0] == T, "actions misaligned"
-            assert rollout.rewards.shape[0] == T, "rewards misaligned"
-            assert rollout.dones.shape[0] == T, "dones misaligned"
-            assert rollout.legal_masks.shape[0] == T, "legal_masks misaligned"
+        assert results == []
+        assert stats.total_games == 0
+        assert stats.total_plies == 6
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +873,7 @@ class TestCrossSlotBatching:
         assert len(results) == 2
         for r in results:
             total = r.a_wins + r.b_wins + r.draws
-            assert total >= 4
+            assert total == 4
 
     def test_rollout_integrity_with_batching(self) -> None:
         """Rollout buffers must stay aligned when inference is batched."""

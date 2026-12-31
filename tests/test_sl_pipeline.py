@@ -116,6 +116,25 @@ class TestCSAParser:
         assert games[0].moves[0].move_usi == "7g7f"
         assert games[0].moves[1].move_usi == "3c3d"
 
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            ("%KACHI", GameOutcome.WIN_BLACK),
+            ("%+ILLEGAL_ACTION", GameOutcome.WIN_WHITE),
+            ("%-ILLEGAL_ACTION", GameOutcome.WIN_BLACK),
+            ("%ILLEGAL_MOVE", GameOutcome.WIN_WHITE),
+            ("+%TORYO", GameOutcome.WIN_WHITE),
+            ("%TSUMI", GameOutcome.WIN_WHITE),
+            ("%JISHOGI", GameOutcome.DRAW),
+            ("%HIKIWAKE", GameOutcome.DRAW),
+        ],
+    )
+    def test_result_from_turn_or_explicit_offender(self, tmp_path, result, expected):
+        path = tmp_path / "game.csa"
+        path.write_text(f"PI,+,+7776FU,T1,-3334FU,T1,{result}\n'comment,not a move\n")
+        [record] = CSAParser().parse(path)
+        assert record.outcome == expected
+
     def test_time_up_result(self, tmp_path):
         """Games ending by %TIME_UP should award win to last mover."""
         csa = CSA_GAME.replace("%TORYO", "%TIME_UP")
@@ -261,7 +280,7 @@ class TestCRLFLineEndings:
             "+2726FU\r\n-8384FU\r\n%TORYO\r\n"
         )
         # Write raw CRLF bytes (non-UTF-8 to trigger fallback)
-        raw_bytes = b"\x83" + csa_content.encode("ascii")
+        raw_bytes = csa_content.replace("N-B", "N-シ").encode("shift_jis")
         csa_file = tmp_path / "crlf.csa"
         csa_file.write_bytes(raw_bytes)
 
@@ -269,6 +288,7 @@ class TestCRLFLineEndings:
         games = list(parser.parse(csa_file))
         assert len(games) == 2, f"Expected 2 games, got {len(games)}"
         assert games[0].metadata.get("player_black") == "A"
+        assert games[0].metadata.get("player_white") == "シ"
         assert games[1].metadata.get("player_black") == "C"
 
     def test_sfen_crlf_defense_in_depth(self, tmp_path, monkeypatch):
@@ -394,22 +414,21 @@ class TestSLTrainer:
         return SEResNetModel(params)
 
     def test_train_one_epoch(self, small_model, tmp_path):
+        from keisei.sl.prepare import prepare_sl_data
         from keisei.sl.trainer import SLConfig, SLTrainer
 
-        n = 16
-        rng = np.random.default_rng(42)
-        write_shard(
-            tmp_path / "shard_000.bin",
-            rng.standard_normal((n, 50 * 81)).astype(np.float32),
-            rng.integers(0, 11259, size=n).astype(np.int64),
-            rng.integers(0, 3, size=n).astype(np.int64),
-            rng.standard_normal(n).astype(np.float32),
+        source = tmp_path / "games.sfen"
+        source.write_text(
+            ("result:win_black\nstartpos\n7g7f\n3c3d\n8h2b+\n3a2b\n\n"
+             "result:draw\nstartpos\n2g2f\n8c8d\n2f2e\n8d8e\n\n") * 2
         )
-
+        output = tmp_path / "training"
+        prepare_sl_data([str(source)], str(output), min_ply=1, shard_size=5)
         config = SLConfig(
-            data_dir=str(tmp_path), batch_size=8, learning_rate=1e-3, total_epochs=1
+            data_dir=str(output), batch_size=8, learning_rate=1e-3, total_epochs=1
         )
         trainer = SLTrainer(small_model, config)
+        assert len(trainer.dataset) == 16
 
         # Capture initial weights
         initial_params = {
@@ -471,7 +490,7 @@ class TestCSAPromotionDetection:
         """A pawn moving into promotion zone and becoming TO should produce USI with '+'."""
         parser = CSAParser()
         # Board has an unpromoted pawn (FU) at (7,3) -- col 7, row 3
-        board: dict[tuple[int, int], str] = {(7, 3): "FU"}
+        board = {"73": "+FU"}
         # Move: pawn at (7,3) moves to (7,2) and becomes TO (promoted pawn)
         # CSA: +7372TO  (source=73, dest=72, piece=TO)
         usi = parser._csa_move_to_usi("+7372TO", board)
@@ -481,7 +500,7 @@ class TestCSAPromotionDetection:
         """An already-promoted piece (TO) moving should NOT produce '++'."""
         parser = CSAParser()
         # Board has a promoted pawn (TO) already at (5,3)
-        board: dict[tuple[int, int], str] = {(5, 3): "TO"}
+        board = {"53": "+TO"}
         # Move: promoted pawn at (5,3) moves to (5,2), still TO
         # CSA: +5352TO
         usi = parser._csa_move_to_usi("+5352TO", board)
@@ -490,7 +509,7 @@ class TestCSAPromotionDetection:
     def test_bishop_promotes_to_horse(self):
         """Bishop (KA) promoting to horse (UM) should produce '+'."""
         parser = CSAParser()
-        board: dict[tuple[int, int], str] = {(8, 8): "KA"}
+        board = {"88": "+KA"}
         # Bishop at (8,8) moves to (2,2) and becomes UM (promoted bishop)
         usi = parser._csa_move_to_usi("+8822UM", board)
         assert usi == "8h2b+", f"Expected '8h2b+' but got '{usi}'"
@@ -498,7 +517,7 @@ class TestCSAPromotionDetection:
     def test_horse_moves_no_promotion_suffix(self):
         """An already-promoted bishop (UM) moving should NOT produce '+'."""
         parser = CSAParser()
-        board: dict[tuple[int, int], str] = {(2, 2): "UM"}
+        board = {"22": "+UM"}
         # UM at (2,2) moves to (3,3), still UM
         usi = parser._csa_move_to_usi("+2233UM", board)
         assert usi == "2b3c", f"Expected '2b3c' (no promotion suffix) but got '{usi}'"
@@ -506,14 +525,14 @@ class TestCSAPromotionDetection:
     def test_rook_promotes_to_dragon(self):
         """Rook (HI) promoting to dragon (RY) should produce '+'."""
         parser = CSAParser()
-        board: dict[tuple[int, int], str] = {(2, 8): "HI"}
+        board = {"28": "+HI"}
         usi = parser._csa_move_to_usi("+2822RY", board)
         assert usi == "2h2b+", f"Expected '2h2b+' but got '{usi}'"
 
     def test_nonpromoting_move_no_suffix(self):
         """A gold (KI) moving -- cannot promote -- should have no suffix."""
         parser = CSAParser()
-        board: dict[tuple[int, int], str] = {(5, 1): "KI"}
+        board = {"51": "+KI"}
         usi = parser._csa_move_to_usi("+5152KI", board)
         assert usi == "5a5b", f"Expected '5a5b' but got '{usi}'"
 
@@ -603,7 +622,7 @@ class TestCSAParserPIForm:
     def test_pi_no_false_promotion_on_pre_promoted_piece(self, tmp_path):
         """Moving an already-promoted piece should NOT add '+' suffix."""
         csa = (
-            "V2.2\nPI\nP+33TO\n+\n"
+            "V2.2\nPI33FU\nP+33TO\n+\n"
             "+3342TO\n%TORYO\n"
         )
         parser = CSAParser()
@@ -630,7 +649,7 @@ class TestCSAParserPIForm:
         """P+ line placing a promoted piece should be tracked for promotion detection."""
         # Place a promoted bishop (UM) at (5,5) via P+, then move it
         csa = (
-            "V2.2\nPI\nP+55UM\n+\n"
+            "V2.2\nPI22KA\nP+55UM\n+\n"
             "+5566UM\n%TORYO\n"
         )
         parser = CSAParser()
@@ -641,18 +660,20 @@ class TestCSAParserPIForm:
         # UM was already promoted — no '+' suffix
         assert games[0].moves[0].move_usi == "5e6f"
 
-    def test_pp_hand_pieces_ignored_for_board(self, tmp_path):
-        """P+00FU (pieces in hand) should not affect board state."""
+    def test_pp_hand_piece_does_not_reappear_on_board(self, tmp_path):
+        """The pawn removed from 3c belongs in Black's hand, not on the board."""
         csa = (
-            "V2.2\nPI\nP+00FU\n+\n"
-            "+7776FU\n-3334FU\n%TORYO\n"
+            "V2.2\nPI33FU\nP+00FU\n+\n"
+            "+7776FU\n-8384FU\n%TORYO\n"
         )
         parser = CSAParser()
         f = tmp_path / "game.csa"
         f.write_text(csa)
-        games = list(parser.parse(f))
-        assert len(games) == 1
-        assert games[0].moves[0].move_usi == "7g7f"
+        game, = parser.parse(f)
+        board, turn, hand, _ = game.start_position.split()
+        assert board.split("/")[2] == "pppppp1pp"
+        assert (turn, hand) == ("b", "P")
+        assert [move.move_usi for move in game.moves] == ["7g7f", "8c8d"]
 
 
 class TestSLTrainerCheckpointRoundTrip:
@@ -773,18 +794,13 @@ class TestSLDatasetTargetValidation:
 
 
 class TestSLDatasetPartialShard:
-    """M2: A shard file smaller than one record should be silently dropped."""
-
-    def test_partial_shard_file_has_zero_items(self, tmp_path):
-        """A shard with fewer bytes than RECORD_SIZE produces an empty dataset."""
+    @pytest.mark.parametrize("extra", [-1, 1])
+    def test_incomplete_record_rejected(self, tmp_path, extra):
         from keisei.sl.dataset import RECORD_SIZE
 
-        # Write a partial shard (fewer bytes than one full record)
-        partial_shard = tmp_path / "shard_000.bin"
-        partial_shard.write_bytes(b"\x00" * (RECORD_SIZE - 1))
-
-        dataset = SLDataset(tmp_path)
-        assert len(dataset) == 0
+        (tmp_path / "shard_000.bin").write_bytes(b"\x00" * (RECORD_SIZE + extra))
+        with pytest.raises(ValueError, match="trailing bytes"):
+            SLDataset(tmp_path)
 
 
 class TestSLTrainerSchedulerAndClipping:
@@ -936,7 +952,7 @@ class TestGameFilterRatingKeys:
         from keisei.sl.parsers import GameFilter, GameRecord, ParsedMove
         gf = GameFilter(min_ply=1, min_rating=1500)
         record = GameRecord(
-            moves=[ParsedMove("7g7f", "startpos")] * 5,
+            moves=[ParsedMove("7g7f")] * 5,
             outcome=GameOutcome.WIN_BLACK,
             metadata={"black_rating": "1200", "white_rating": "1600"},
         )
@@ -946,7 +962,7 @@ class TestGameFilterRatingKeys:
         from keisei.sl.parsers import GameFilter, GameRecord, ParsedMove
         gf = GameFilter(min_ply=1, min_rating=1500)
         record = GameRecord(
-            moves=[ParsedMove("7g7f", "startpos")] * 5,
+            moves=[ParsedMove("7g7f")] * 5,
             outcome=GameOutcome.WIN_BLACK,
             metadata={"black_rating": "1600", "white_rating": "1200"},
         )
@@ -956,7 +972,7 @@ class TestGameFilterRatingKeys:
         from keisei.sl.parsers import GameFilter, GameRecord, ParsedMove
         gf = GameFilter(min_ply=1, min_rating=1500)
         record = GameRecord(
-            moves=[ParsedMove("7g7f", "startpos")] * 5,
+            moves=[ParsedMove("7g7f")] * 5,
             outcome=GameOutcome.WIN_BLACK,
             metadata={"black_rating": "1600", "white_rating": "1700"},
         )
@@ -966,7 +982,7 @@ class TestGameFilterRatingKeys:
         from keisei.sl.parsers import GameFilter, GameRecord, ParsedMove
         gf = GameFilter(min_ply=1, min_rating=1500)
         record = GameRecord(
-            moves=[ParsedMove("7g7f", "startpos")] * 5,
+            moves=[ParsedMove("7g7f")] * 5,
             outcome=GameOutcome.WIN_BLACK,
             metadata={},
         )
@@ -976,7 +992,7 @@ class TestGameFilterRatingKeys:
         from keisei.sl.parsers import GameFilter, GameRecord, ParsedMove
         gf = GameFilter(min_ply=1, min_rating=1500)
         record = GameRecord(
-            moves=[ParsedMove("7g7f", "startpos")] * 5,
+            moves=[ParsedMove("7g7f")] * 5,
             outcome=GameOutcome.WIN_BLACK,
             metadata={"rating": "unknown"},
         )
@@ -1136,8 +1152,8 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
         records = list(parser.parse(csa_file))
         assert len(records) == 0
 
-    def test_jishogi_last_mover_wins(self, tmp_path):
-        """Impasse declaration (%JISHOGI) — last mover wins."""
+    def test_jishogi_is_draw(self, tmp_path):
+        """The impasse draw is not a declaration of victory by the last mover."""
         csa_text = """V2.2
 N+Player1
 N-Player2
@@ -1161,8 +1177,7 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
         parser = CSAParser()
         records = list(parser.parse(csa_file))
         assert len(records) == 1
-        # Last mover is "+" (Black made the 3rd move +2726FU)
-        assert records[0].outcome == GameOutcome.WIN_BLACK
+        assert records[0].outcome == GameOutcome.DRAW
 
     def test_sennichite_is_draw(self, tmp_path):
         """Repetition (%SENNICHITE) — draw."""

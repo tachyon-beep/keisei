@@ -28,7 +28,6 @@ class SLConfig:
     lambda_score: float = 0.02
     grad_clip: float = 0.5
     use_amp: bool = False
-    allow_placeholder: bool = False
 
     def __post_init__(self) -> None:
         if self.grad_clip <= 0:
@@ -107,9 +106,7 @@ class SLTrainer:
             device_type=self._amp_device_type,
         )
 
-        self.dataset = SLDataset(
-            Path(config.data_dir), allow_placeholder=config.allow_placeholder,
-        )
+        self.dataset = SLDataset(Path(config.data_dir))
         is_cuda = self.device.type == "cuda"
         has_data = len(self.dataset) > 0
         self.dataloader = DataLoader(

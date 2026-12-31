@@ -252,42 +252,71 @@ class TestSplitMergeIntegration:
         assert loop.global_step == 4
 
 
+def test_mixed_game_endings_share_a_denominator_and_persist_diagnostics(katago_config):
+    env = _make_mock_katago_vecenv(terminate_at_step=2)
+    step = env.step.side_effect
+
+    def mixed_step(actions):
+        result = step(actions)
+        if result.terminated[0]:
+            result.truncated[1] = True
+            env.episodes_completed = 2
+            env.mean_episode_length = 2.0
+        return result
+
+    env.step.side_effect = mixed_step
+    loop = KataGoTrainingLoop(katago_config, vecenv=env)
+    loop.run(num_epochs=1, steps_per_epoch=2)
+    with sqlite3.connect(loop.db_path) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM metrics").fetchone()
+    assert row["win_rate"] is None  # Both colors used the same learner.
+    assert row["white_win_rate"] == row["truncation_rate"] == 0.5
+    assert row["black_win_rate"] == row["draw_rate"] == 0
+    assert row["value_label_coverage"] == 0.5
+    assert row["value_loss"] > 0 and row["score_loss"] > 0
+    assert 0 <= row["value_ece"] <= 1
+    assert row["approx_kl"] >= 0
+    assert 0 <= row["clip_fraction"] <= 1
+
+
+@pytest.mark.parametrize("seat_interval", [2, 5])
+def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(katago_config, seat_interval):
+    from keisei.config import GauntletConfig, HistoricalLibraryConfig
+
+    league = LeagueConfig(
+        tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=seat_interval,
+        snapshot_interval=10, color_randomization=False, dispatcher_max_queue_depth=1,
+        history=HistoricalLibraryConfig(min_epoch_for_selection=1, refresh_interval_epochs=2),
+        gauntlet=GauntletConfig(interval_epochs=2),
+    )
+    loop = KataGoTrainingLoop(dataclasses.replace(katago_config, league=league), vecenv=_make_mock_katago_vecenv())
+    first_id = loop._learner_entry_id
+    with patch("keisei.db.tournament_queue.get_active_queue_depth", return_value=1):
+        loop.run(num_epochs=2, steps_per_epoch=2)
+    with sqlite3.connect(loop.db_path) as db:
+        pairings = db.execute(
+            "SELECT q.epoch, e.created_epoch, s.historical_entry_id "
+            "FROM tournament_gauntlet_queue q JOIN tournament_gauntlet_slots s USING(epoch) "
+            "JOIN league_entries e ON e.id=q.learner_entry_id"
+        ).fetchall()
+    assert pairings == [(2, 2, first_id)]
+    assert (loop._learner_entry_id == first_id) == (seat_interval != 2)
+
+
 class TestSeatRotation:
     def test_rotation_after_epochs_per_seat(self, katago_config, tmp_path):
-        """After epochs_per_seat, optimizer should be reset."""
+        """Scheduled rotation publishes a new learner snapshot."""
         mock_env = _make_mock_katago_vecenv(num_envs=2)
         katago_config = _with_league(katago_config, tmp_path, snapshot_interval=2)
         league = dataclasses.replace(katago_config.league, epochs_per_seat=3)
         katago_config = dataclasses.replace(katago_config, league=league)
 
         loop = KataGoTrainingLoop(katago_config, vecenv=mock_env)
+        initial_id = loop._learner_entry_id
         loop.run(num_epochs=4, steps_per_epoch=2)
-        assert loop.epoch == 3  # completed epochs 0,1,2,3
-
-    def test_optimizer_replaced_after_rotation(self, katago_config):
-        """Seat rotation must create a new optimizer (old momentum discarded)."""
-        config = dataclasses.replace(katago_config, league=_make_league_config(epochs_per_seat=1))
-        mock_env = _make_mock_katago_vecenv(num_envs=2, terminate_at_step=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        original_optimizer_id = id(loop.ppo.optimizer)
-        loop._rotate_seat(epoch=0)
-        assert id(loop.ppo.optimizer) != original_optimizer_id
-
-    def test_new_optimizer_references_current_params(self, katago_config):
-        """New optimizer must reference the current model's parameters."""
-        config = dataclasses.replace(katago_config, league=_make_league_config(epochs_per_seat=1))
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        loop._rotate_seat(epoch=0)
-
-        opt_params = set()
-        for group in loop.ppo.optimizer.param_groups:
-            for p in group["params"]:
-                opt_params.add(id(p))
-        model_params = {id(p) for p in loop.ppo.model.parameters()}
-        assert opt_params == model_params
+        assert loop._learner_entry_id != initial_id
+        assert loop.store.get_entry(loop._learner_entry_id).created_epoch == 3
 
     def test_learner_entry_id_updated(self, katago_config):
         """B5 fix: _learner_entry_id should change after rotation."""
@@ -298,50 +327,6 @@ class TestSeatRotation:
         original_id = loop._learner_entry_id
         loop._rotate_seat(epoch=0)
         assert loop._learner_entry_id != original_id
-
-    def test_warmup_epochs_extended(self, katago_config):
-        """B2 fix: warmup_epochs = epoch + 1 + original_warmup_duration."""
-        config = dataclasses.replace(katago_config, league=_make_league_config(epochs_per_seat=1))
-        config = dataclasses.replace(
-            config,
-            training=dataclasses.replace(
-                config.training,
-                algorithm_params={
-                    **config.training.algorithm_params,
-                    "rl_warmup": {"epochs": 3, "entropy_bonus": 0.05},
-                },
-            ),
-        )
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        assert loop._original_warmup_duration == 3
-        loop._rotate_seat(epoch=5)
-        # warmup_epochs = 5 + 1 + 3 = 9
-        assert loop.ppo.warmup_epochs == 9
-
-    def test_lr_scheduler_reconnected(self, katago_config):
-        """B1 fix: LR scheduler should point at the new optimizer."""
-        config = dataclasses.replace(katago_config, league=_make_league_config(epochs_per_seat=1))
-        config = dataclasses.replace(
-            config,
-            training=dataclasses.replace(
-                config.training,
-                algorithm_params={
-                    **config.training.algorithm_params,
-                    "lr_schedule": {"type": "plateau", "factor": 0.5, "patience": 10},
-                },
-            ),
-        )
-        mock_env = _make_mock_katago_vecenv(num_envs=2)
-        loop = KataGoTrainingLoop(config, vecenv=mock_env)
-
-        assert loop.lr_scheduler is not None
-        old_scheduler_id = id(loop.lr_scheduler)
-        loop._rotate_seat(epoch=0)
-        assert id(loop.lr_scheduler) != old_scheduler_id
-        # Scheduler's optimizer should be the new one
-        assert loop.lr_scheduler.optimizer is loop.ppo.optimizer
 
 
 class TestCheckResume:
@@ -471,39 +456,11 @@ class TestRotateSeatIsolation:
         assert loop._learner_entry_id != old_id
         assert loop._learner_entry_id is not None
 
-    def test_optimizer_is_new_object(self, katago_config, tmp_path):
-        """After _rotate_seat, the optimizer is a fresh instance."""
+    def test_rotations_do_not_restart_entropy_decay(self, katago_config, tmp_path):
         loop = self._make_loop_with_league(katago_config, tmp_path)
-        old_optimizer = loop.ppo.optimizer
-        loop._rotate_seat(epoch=2)
-        assert loop.ppo.optimizer is not old_optimizer
-
-    def test_warmup_extends_correctly(self, katago_config, tmp_path):
-        """warmup_epochs = (epoch + 1) + _original_warmup_duration after rotation."""
-        loop = self._make_loop_with_league(katago_config, tmp_path)
-        original_duration = loop._original_warmup_duration
-        assert original_duration == 5  # from rl_warmup config
-
-        loop._rotate_seat(epoch=9)
-        # warmup_epochs should be (9 + 1) + 5 = 15
-        assert loop.ppo.warmup_epochs == 10 + original_duration
-
-        # Second rotation: still uses _original_ duration, not accumulated
-        loop._rotate_seat(epoch=19)
-        assert loop.ppo.warmup_epochs == 20 + original_duration
-
-    def test_lr_scheduler_references_new_optimizer(self, katago_config, tmp_path):
-        """After rotation, LR scheduler should reference the new optimizer."""
-        loop = self._make_loop_with_league(katago_config, tmp_path)
-        assert loop.lr_scheduler is not None
-
-        old_scheduler = loop.lr_scheduler
-        loop._rotate_seat(epoch=2)
-
-        # The scheduler should be a new object
-        assert loop.lr_scheduler is not old_scheduler
-        # The new scheduler's optimizer should be the new optimizer
-        assert loop.lr_scheduler.optimizer is loop.ppo.optimizer
+        for epoch in (2, 5, 8):
+            loop._rotate_seat(epoch)
+        assert loop.ppo.get_entropy_coeff(9) == loop.ppo.params.lambda_entropy
 
 
 class TestCheckpointWrittenToDisk:
@@ -543,7 +500,7 @@ class TestCheckpointWrittenToDisk:
 
 
 class TestRotateSeat:
-    """T6: Verify _rotate_seat() resets optimizer and recreates LR scheduler."""
+    """League snapshots should not restart optimization."""
 
     @pytest.fixture
     def league_config(self, tmp_path):
@@ -597,46 +554,19 @@ class TestRotateSeat:
             ),
         )
 
-    def test_rotate_seat_resets_optimizer(self, league_config):
-        """After rotation, optimizer should be fresh (no momentum buffers)."""
+    def test_rotation_preserves_adam_and_lr_history(self, league_config):
         mock_env = _make_mock_katago_vecenv(num_envs=2, alternate_players=True)
         loop = KataGoTrainingLoop(league_config, vecenv=mock_env)
-
-        # Run a few steps to populate optimizer state
         loop.run(num_epochs=1, steps_per_epoch=4)
-        assert len(loop.ppo.optimizer.state) > 0, "Optimizer should have state after training"
-
-        # Perform seat rotation
-        old_optimizer_id = id(loop.ppo.optimizer)
+        param = next(loop.model.parameters())
+        state = loop.ppo.optimizer.state[param]
+        moment = state["exp_avg"].clone()
+        assert moment.abs().sum() > 0
+        loop.lr_scheduler.num_bad_epochs = 2
         loop._rotate_seat(epoch=1)
-
-        # Optimizer should be a new instance with empty state
-        assert id(loop.ppo.optimizer) != old_optimizer_id, "Should be a new optimizer instance"
-        assert len(loop.ppo.optimizer.state) == 0, "Fresh optimizer should have no state"
-
-    def test_rotate_seat_recreates_lr_scheduler(self, league_config):
-        """After rotation, LR scheduler should point at the new optimizer."""
-        mock_env = _make_mock_katago_vecenv(num_envs=2, alternate_players=True)
-        loop = KataGoTrainingLoop(league_config, vecenv=mock_env)
-
-        old_scheduler = loop.lr_scheduler
-        assert old_scheduler is not None, "League config should create LR scheduler"
-
-        loop._rotate_seat(epoch=1)
-
-        assert loop.lr_scheduler is not old_scheduler, "Should be a new scheduler"
-        # Verify the new scheduler is connected to the new optimizer
-        assert loop.lr_scheduler is not None
+        torch.testing.assert_close(loop.ppo.optimizer.state[param]["exp_avg"], moment)
+        assert loop.lr_scheduler.num_bad_epochs == 2
         assert loop.lr_scheduler.optimizer is loop.ppo.optimizer
-
-    def test_rotate_seat_extends_warmup(self, league_config):
-        """Warmup should be extended relative to the rotation epoch."""
-        mock_env = _make_mock_katago_vecenv(num_envs=2, alternate_players=True)
-        loop = KataGoTrainingLoop(league_config, vecenv=mock_env)
-        assert loop._original_warmup_duration == 3  # from rl_warmup config
-        loop._rotate_seat(epoch=10)
-        # warmup should be epoch+1 + original_duration = 11 + 3 = 14
-        assert loop.ppo.warmup_epochs == 14
 
     def test_rotate_seat_updates_learner_entry(self, league_config):
         """Rotation should create a new pool entry and update the learner ID."""

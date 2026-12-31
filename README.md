@@ -246,6 +246,46 @@ uv run keisei-train keisei-katago.toml --epochs 100 --steps-per-epoch 256
 | `keisei-serve`      | Launch the spectator WebUI               |
 | `keisei-prepare-sl` | Prepare supervised learning datasets     |
 
+### Preparing expert games
+
+Rebuild the native extension before preparing CSA or SFEN records. Match
+`--max-ply` to the training configuration so the move-count feature uses the
+same scale.
+
+```bash
+(cd shogi-engine/crates/shogi-gym && maturin develop --release)
+uv run keisei-prepare-sl --sources games/ --output data/sl --max-ply 500
+```
+
+The engine replays each game to generate observations, legal move targets,
+mover-relative outcomes and material scores. Regenerate old placeholder shards
+from their original game records; they cannot be used for pretraining.
+
+### Checking playing strength
+
+Compare frozen checkpoints under the same game limit and seed:
+
+```bash
+uv run keisei-evaluate --checkpoint-a candidate.pt --checkpoint-b reference.pt --games 400 --max-ply 512 --seed 42
+```
+
+New checkpoints carry model dimensions. For older, non-default models, pass
+`--config-a` and/or `--config-b` with the corresponding training TOML. Use an
+even game count for equal turns as Black. Read the score and confidence interval
+alongside the truncation count: a move-limit stop is not a Shogi draw.
+
+League seat changes keep the learner's Adam state and entropy schedule. Both
+in-process and sidecar tournaments start pairings from fresh positions. The
+sidecar queues historical comparisons against frozen snapshots separately from
+ordinary league games.
+
+On the Training dashboard, compare W/D/L cross-entropy and accuracy with
+calibration error and label coverage. Coverage counts positions in completed
+games divided by positions in completed **and** truncated games; ongoing games
+are pending. A missing critic measurement is not a zero loss. Check truncation
+alongside game length, and use head-to-head games rather than loss to judge
+playing strength.
+
 ## Configuration
 
 Training is configured via TOML files. Several configurations are provided

@@ -540,39 +540,34 @@ impl GameState {
     /// 3. Impasse (automatic 24-point adjudication)
     /// 4. Max ply reached, only if the game has no genuine terminal outcome
     pub fn check_termination(&mut self) {
-        if self.result.is_terminal() {
-            return;
-        }
-
-        // 1. Sennichite / perpetual check.
-        if let Some(result) = crate::rules::check_sennichite(self) {
-            self.result = result;
-            return;
-        }
-
-        // 2. No legal moves: checkmate or stalemate.
-        let moves = self.legal_moves();
-        if moves.is_empty() {
-            if self.is_in_check() {
-                // Current player is checkmated — opponent wins.
-                self.result = GameResult::Checkmate {
-                    winner: self.position.current_player.opponent(),
-                };
-            } else {
-                // Stalemate — in Shogi, the player with no moves loses.
-                // (Stalemate is a loss for the side without moves.)
-                self.result = GameResult::Checkmate {
-                    winner: self.position.current_player.opponent(),
-                };
-            }
-        } else if let Some(result) = crate::rules::check_impasse(self) {
-            // 3. Only adjudicate an impasse after ruling out a decisive ending.
-            self.result = result;
-        } else if self.ply >= self.max_ply {
-            // 4. Truncate only an otherwise ongoing game. A mate or repetition
-            // on the last allowed ply must retain its terminal reward.
+        self.adjudicate_position();
+        if !self.result.is_terminal() && self.ply >= self.max_ply {
             self.result = GameResult::MaxMoves;
         }
+    }
+
+    /// Apply board and history rules and return the moves still playable.
+    /// Recorded games are not subject to a training environment's ply cutoff.
+    pub fn adjudicate_position(&mut self) -> Vec<Move> {
+        if self.result.is_terminal() {
+            return Vec::new();
+        }
+        if let Some(result) = crate::rules::check_sennichite(self) {
+            self.result = result;
+            return Vec::new();
+        }
+        let moves = self.legal_moves();
+        if moves.is_empty() {
+            // In Shogi both checkmate and stalemate lose for the side to move.
+            self.result = GameResult::Checkmate {
+                winner: self.position.current_player.opponent(),
+            };
+        } else if let Some(result) = crate::rules::check_impasse(self) {
+            self.result = result;
+        } else {
+            return moves;
+        }
+        Vec::new()
     }
 
     // -----------------------------------------------------------------------

@@ -19,7 +19,7 @@ from keisei.training.gae import compute_gae_gpu
 from keisei.training.models.katago_base import KataGoBaseModel
 from keisei.training.outcomes import GameOutcomeBatch
 from keisei.training.policy import masked_categorical
-from keisei.training.value_adapter import wdl_cross_entropy_loss as wdl_cross_entropy_loss
+from keisei.training.value_adapter import MultiHeadValueAdapter
 
 
 def _amp_dtype_and_device(use_amp: bool, device: torch.device) -> tuple[torch.dtype, str]:
@@ -49,25 +49,47 @@ def ppo_clip_loss(
     return -torch.min(surr1, surr2).mean()
 
 
+class _ValueMetrics:
+    """Accumulate counts and top-class confidence gaps, not minibatch means."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.predictions = torch.zeros(3, device=device)
+        self.correct = torch.zeros((), device=device)
+        self.gaps = torch.zeros(10, device=device)
+
+    @torch.no_grad()
+    def add(self, logits: torch.Tensor, targets: torch.Tensor) -> None:
+        confidence, predicted = logits.float().softmax(dim=-1).max(dim=-1)
+        correct = (predicted == targets).float()
+        self.predictions.scatter_add_(0, predicted, torch.ones_like(confidence))
+        self.correct += correct.sum()
+        bins = (confidence * self.gaps.numel()).long().clamp_max_(self.gaps.numel() - 1)
+        self.gaps.scatter_add_(0, bins, confidence - correct)
+
+    def result(self, distributed: bool = False) -> dict[str, float]:
+        totals = torch.cat((self.predictions, self.correct.reshape(1), self.gaps))
+        if distributed:
+            dist.all_reduce(totals)
+        wins, draws, losses, correct, *gaps = totals.tolist()
+        n = wins + draws + losses
+        if not n:
+            return {}
+        return {
+            "value_accuracy": correct / n,
+            "value_ece": sum(map(abs, gaps)) / n,
+            "frac_predicted_win": wins / n,
+            "frac_predicted_draw": draws / n,
+            "frac_predicted_loss": losses / n,
+        }
+
+
 def compute_value_metrics(
     value_logits: torch.Tensor, value_targets: torch.Tensor,
 ) -> dict[str, float]:
-    """Compute value prediction metrics for monitoring.
-
-    Args:
-        value_logits: (N, 3) raw W/D/L logits
-        value_targets: (N,) int targets {0=W, 1=D, 2=L}
-
-    Returns:
-        Dict with value_accuracy, frac_predicted_win/draw/loss
-    """
-    predictions = value_logits.argmax(dim=-1)
-    return {
-        "value_accuracy": (predictions == value_targets).float().mean().item(),
-        "frac_predicted_win": (predictions == 0).float().mean().item(),
-        "frac_predicted_draw": (predictions == 1).float().mean().item(),
-        "frac_predicted_loss": (predictions == 2).float().mean().item(),
-    }
+    """W/D/L accuracy, class frequencies and ten-bin expected calibration error."""
+    metrics = _ValueMetrics(value_logits.device)
+    metrics.add(value_logits, value_targets)
+    return metrics.result()
 
 
 @dataclass(frozen=True)
@@ -466,6 +488,10 @@ class KataGoPPOAlgorithm:
         # gradient updates, including BN affine parameters.
         _log = logging.getLogger(__name__)
         self.forward_model.eval()
+        self._batch_norms = [
+            layer for layer in self.model.modules()
+            if isinstance(layer, (torch.nn.BatchNorm2d, torch.nn.SyncBatchNorm)) and layer.track_running_stats
+        ]
         self.compiled_model: Callable[..., Any] | None = None
         if self.params.compile_mode is not None:
             if self.params.compile_mode == "reduce-overhead" and self.params.compile_dynamic:
@@ -514,6 +540,19 @@ class KataGoPPOAlgorithm:
         self.warmup_epochs = warmup_epochs
         self.warmup_entropy = warmup_entropy
         self.current_entropy_coeff = params.lambda_entropy
+
+    @torch.no_grad()
+    def _refresh_normalization(self, actor_obs: torch.Tensor) -> None:
+        """Update running statistics once between policies, never inside a PPO ratio."""
+        # Use a shuffled actor minibatch, not delayed critic observations. Leave
+        # dropout and other layers in inference mode and avoid compiling a second graph.
+        for layer in self._batch_norms:
+            layer.train()
+        try:
+            self.model(actor_obs)
+        finally:
+            for layer in self._batch_norms:
+                layer.eval()
 
     def get_entropy_coeff(self, epoch: int) -> float:
         """Return the entropy coefficient for the current epoch.
@@ -632,7 +671,7 @@ class KataGoPPOAlgorithm:
         self,
         buffer: KataGoRolloutBuffer,
         next_values: torch.Tensor,
-        value_adapter: Any | None = None,
+        value_adapter: MultiHeadValueAdapter | None = None,
         heartbeat_fn: Any | None = None,
         critic_batch: GameOutcomeBatch | None = None,
     ) -> dict[str, float]:
@@ -849,6 +888,16 @@ class KataGoPPOAlgorithm:
             gpu_obs = data["observations"].to(device)
             gpu_legal_masks = data["legal_masks"].to(device)
 
+        # V + unnormalized GAE is the lambda-return. Preserve sufficient
+        # statistics so distributed explained variance uses the global mean.
+        residuals = advantages.double()
+        returns = data["values"] + residuals
+        moments = torch.stack((
+            returns.sum(), torch.dot(returns, returns),
+            residuals.sum(), torch.dot(residuals, residuals),
+        )).to(device)
+        del residuals, returns
+
         # Advantage normalization runs on CPU while obs transfer proceeds on GPU
         if advantages.numel() > 1:
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -873,13 +922,12 @@ class KataGoPPOAlgorithm:
         acc_entropy = torch.tensor(0.0, device=device)
         acc_grad_norm = torch.tensor(0.0, device=device)
         num_updates = 0
-        # Pre-allocate zero tensor used when value_adapter merges score loss
-        # internally — avoids a per-mini-batch allocation inside the AMP context.
-        _zero = torch.tensor(0.0, device=device)
-
-        # Save last mini-batch outputs for value metrics (avoids extra eval pass)
-        last_value_logits = None
-        last_value_cats = None
+        acc_kl = torch.zeros((), device=device)
+        acc_clipped = torch.zeros((), device=device)
+        actor_rows = 0
+        labelled_rows = torch.zeros((), device=device)
+        value_metrics = _ValueMetrics(device)
+        adapter = value_adapter or MultiHeadValueAdapter(self.params.lambda_value, self.params.lambda_score)
 
         actor_batches = (total_samples + batch_size - 1) // batch_size
         for _ in range(self.params.epochs_per_batch):
@@ -957,38 +1005,10 @@ class KataGoPPOAlgorithm:
                     entropy_logits = distribution.logits.masked_fill(~batch_legal_masks, 0.0)
                     entropy = -(distribution.probs * entropy_logits).sum(dim=-1).mean()
 
-                    # Value + score loss — dispatch through adapter if provided
-                    if value_adapter is not None:
-                        value_score_loss = value_adapter.compute_value_loss(
-                            value_logits,
-                            returns=None,
-                            value_cats=batch_value_cats,
-                            score_targets=batch_score_targets,
-                            score_pred=score_predictions,
-                        )
-                        # For metrics tracking, decompose (adapter combines them)
-                        value_loss = value_score_loss  # combined
-                        score_loss = _zero
-                    else:
-                        # Default: inline KataGo multi-head (backward compatible)
-                        value_loss = _zero
-                        if self.params.lambda_value:
-                            value_loss = wdl_cross_entropy_loss(
-                                value_logits, batch_value_cats,
-                            )
-
-                        # Score loss (MSE on normalized material balance).
-                        # Every position has a real target — no NaN masking needed.
-                        score_loss = _zero
-                        if self.params.lambda_score:
-                            score_loss = F.mse_loss(
-                                score_predictions.float().squeeze(-1), batch_score_targets,
-                            )
-
-                        value_score_loss = (
-                            self.params.lambda_value * value_loss
-                            + self.params.lambda_score * score_loss
-                        )
+                    value_loss, score_loss = adapter.loss_components(
+                        value_logits, batch_value_cats, score_predictions, batch_score_targets,
+                    )
+                    value_score_loss = adapter.lambda_value * value_loss + adapter.lambda_score * score_loss
 
                     # Combined loss
                     loss = (
@@ -1031,10 +1051,20 @@ class KataGoPPOAlgorithm:
                     self._timing_events["update_forward_backward_ms"].append((_fb_start, _fb_end))
 
                 # Accumulate on GPU — no .item() sync per mini-batch
-                acc_policy_loss += policy_loss.detach()
-                acc_value_loss += value_loss.detach()
-                acc_score_loss += score_loss.detach()
-                acc_entropy += entropy.detach()
+                actor_rows += actor_count
+                acc_policy_loss += policy_loss.detach() * actor_count
+                acc_score_loss += score_loss.detach() * actor_count
+                acc_entropy += entropy.detach() * actor_count
+                log_ratio = new_log_probs.detach() - batch_old_log_probs
+                ratio_delta = log_ratio.expm1()
+                acc_kl += (ratio_delta - log_ratio).sum()
+                acc_clipped += (ratio_delta.abs() > self.params.clip_epsilon).sum()
+                if adapter.lambda_value:
+                    labelled = batch_value_cats >= 0
+                    count = labelled.sum()
+                    labelled_rows += count
+                    acc_value_loss += value_loss.detach() * count
+                    value_metrics.add(value_logits.detach()[labelled], batch_value_cats[labelled])
                 acc_grad_norm += (
                     grad_norm.detach()
                     if isinstance(grad_norm, torch.Tensor)
@@ -1042,13 +1072,11 @@ class KataGoPPOAlgorithm:
                 )
                 num_updates += 1
 
-                # Save last mini-batch for value metrics (replaces extra eval pass)
-                if batch_value_cats.numel():
-                    last_value_logits = value_logits.detach()
-                    last_value_cats = batch_value_cats
-
                 if heartbeat_fn is not None:
                     heartbeat_fn()
+
+        if num_updates and self._batch_norms:
+            self._refresh_normalization(gpu_obs[indices[:batch_size]])
 
         # Free GPU copies of the dataset now that the epoch loop is done
         del gpu_obs, gpu_actions, gpu_old_log_probs, gpu_advantages
@@ -1056,24 +1084,35 @@ class KataGoPPOAlgorithm:
 
         buffer.clear()
 
-        # Single GPU→CPU sync for all accumulated losses
-        denom = max(num_updates, 1)
+        distributed = isinstance(self.forward_model, DistributedDataParallel)
+        sums = torch.stack((
+            acc_policy_loss, acc_value_loss, acc_score_loss, acc_entropy, acc_grad_norm,
+            acc_kl, acc_clipped, labelled_rows,
+        ))
+        if distributed:
+            dist.all_reduce(sums)
+            dist.all_reduce(moments)
+            # Actor schedule and rejected optimizer steps are synchronized across ranks.
+            world_size = dist.get_world_size()
+            actor_rows *= world_size
+            total_samples *= world_size
+            num_updates *= world_size
+        policy, value, score, entropy_sum, grad, kl, clipped, labels = sums.tolist()
+        denom = max(actor_rows, 1)
         metrics = {
-            "policy_loss": (acc_policy_loss / denom).item(),
-            "value_loss": (acc_value_loss / denom).item(),
-            "score_loss": (acc_score_loss / denom).item(),
-            "entropy": (acc_entropy / denom).item(),
-            "gradient_norm": (acc_grad_norm / denom).item(),
+            "policy_loss": policy / denom,
+            "value_loss": value / max(labels, 1),
+            "score_loss": score / denom,
+            "entropy": entropy_sum / denom,
+            "gradient_norm": grad / max(num_updates, 1),
+            "approx_kl": kl / denom,
+            "clip_fraction": clipped / denom,
         }
-
-        # Value prediction metrics from last mini-batch (no extra forward pass)
-        if last_value_logits is not None and last_value_cats is not None:
-            valid_mask = last_value_cats >= 0
-            if valid_mask.any():
-                value_metrics = compute_value_metrics(
-                    last_value_logits[valid_mask], last_value_cats[valid_mask]
-                )
-                metrics.update(value_metrics)
+        ret, ret_sq, adv, adv_sq = moments.tolist()
+        total_variation = ret_sq - ret * ret / total_samples
+        if total_variation > 0:
+            metrics["explained_variance"] = 1 - max(0.0, adv_sq - adv * adv / total_samples) / total_variation
+        metrics.update(value_metrics.result(distributed))
 
         self.forward_model.eval()
         return metrics

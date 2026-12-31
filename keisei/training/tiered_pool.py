@@ -233,7 +233,13 @@ class TieredPool:
         """Run end-of-epoch maintenance (frontier review, historical refresh, etc.)."""
         if self.frontier_manager.is_due_for_review(epoch):
             self.frontier_manager.review(epoch)
-        if self.historical_library.is_due_for_refresh(epoch):
+        # A due sidecar benchmark selects strictly earlier checkpoints in
+        # its enqueue transaction. Don't first repoint a slot at the learner.
+        if self.historical_library.is_due_for_refresh(epoch) and not (
+            self.config.tournament_enabled
+            and self.config.tournament_mode == "sidecar"
+            and self.is_gauntlet_due(epoch)
+        ):
             self.historical_library.refresh(epoch)
 
     def is_gauntlet_due(self, epoch: int) -> bool:

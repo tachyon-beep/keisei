@@ -19,7 +19,7 @@ from keisei.db import init_db
 from keisei.db.tournament_queue import claim_next_pairings_batch, enqueue_pairings
 from keisei.training.concurrent_matches import ConcurrentMatchPool
 from keisei.training.dynamic_trainer import DynamicTrainer, MatchRollout
-from keisei.training.match_utils import play_batch
+from keisei.training.match_utils import play_match
 from keisei.training.opponent_store import OpponentStore, Role
 from keisei.training.tournament_runner import TournamentWorker
 
@@ -188,6 +188,9 @@ class TwoPlyEnv:
 @pytest.mark.parametrize('concurrent', [False, True])
 def test_collectors_preserve_behavior_log_probs_revisions_and_observations(league, concurrent):
     store, a, b = league
+    state = SmallModel().state_dict()
+    state['policy.bias'][0] = -1000.  # B always chooses action 1; A is uniform.
+    store.save_weights(b.id, state)
     model_a, model_b = store.load_opponent(a), store.load_opponent(b)
     env = TwoPlyEnv()
     if concurrent:
@@ -195,23 +198,32 @@ def test_collectors_preserve_behavior_log_probs_revisions_and_observations(leagu
         results, _ = pool.run_round(
             env, [(a, b)], load_fn=lambda entry: model_a if entry.id == a.id else model_b,
             release_fn=lambda *_: None, trainable_fn=lambda *_: True,
-            games_per_match=1, max_ply=2,
+            games_per_match=2, max_ply=2,
         )
         data = results[0].rollout
     else:
-        _, _, _, data = play_batch(
+        data = play_match(
             env, model_a, model_b, device=torch.device('cpu'), num_envs=1,
-            max_ply=2, collect_rollout=True,
-        )
+            max_ply=2, games_target=2, collect_rollout=True,
+        ).rollout
     assert data is not None
-    assert data.observations[:, 0, 0].tolist() == [0., 1.]
-    torch.testing.assert_close(data.log_probs, torch.full((2, 1), -0.693147))
-    assert data.terminated[:, 0].tolist() == [False, True]
+    assert data.observations[:, 0, 0].tolist() == [0., 1., 0., 1.]
+    assert data.perspective[:, 0].tolist() == [0, 1, 1, 0]
+    torch.testing.assert_close(data.log_probs[:, 0], torch.tensor([-.693147, 0., 0., -.693147]))
+    assert data.terminated[:, 0].tolist() == [False, True, False, True]
     assert data.checkpoint_versions == (store.checkpoint_version(a), store.checkpoint_version(b))
+    trainer = trainer_for(store)
+    for side, entry in enumerate((a, b)):
+        trainer.record_match(entry.id, data, side)
+        obs, _, rewards, _, _ = trainer._prepare_batch(entry.id, 'cpu')
+        assert obs.flatten().tolist() == [side, 1 - side]
+        assert rewards.tolist() == ([-1., 1.] if side == 0 else [1., -1.])
+        torch.testing.assert_close(trainer._prepared_log_probs, torch.full((2,), -.693147 if side == 0 else 0.))
 
 
+@pytest.mark.parametrize("black_owner", [0, 1])
 @pytest.mark.parametrize("both_dynamic", [False, True])
-def test_sidecar_runs_real_dynamic_learning(league, both_dynamic):
+def test_sidecar_runs_real_dynamic_learning(league, both_dynamic, black_owner):
     store, a, b = league
     if both_dynamic:
         store.update_role(b.id, Role.DYNAMIC, "test both trainable sides")
@@ -224,13 +236,16 @@ def test_sidecar_runs_real_dynamic_learning(league, both_dynamic):
     )
     enqueue_pairings(store.db_path, round_id=1, pairings=[(a.id, b.id, 1)], epoch=1)
     claims = claim_next_pairings_batch(store.db_path, worker_id='dynamic-test', limit=1, current_epoch=1, max_staleness_epochs=50)
-    worker._play_batch(TwoPlyEnv(), claims)
+    with patch("keisei.training.match_utils.random.randrange", return_value=black_owner):
+        worker._play_batch(TwoPlyEnv(), claims)
     assert store.get_entry(a.id).update_count == 1
-    learned = store.load_opponent(a)(torch.ones(1, 1)).value_logits.softmax(-1)[0, 2]
+    # White always wins in TwoPlyEnv; the learner can play either colour.
+    a_category = 2 if black_owner == 0 else 0
+    learned = store.load_opponent(a)(torch.ones(1, 1)).value_logits.softmax(-1)[0, a_category]
     assert learned > 1 / 3
     if both_dynamic:
         assert store.get_entry(b.id).update_count == 1
-        assert store.load_opponent(b)(torch.ones(1, 1)).value_logits.softmax(-1)[0, 0] > 1 / 3
+        assert store.load_opponent(b)(torch.ones(1, 1)).value_logits.softmax(-1)[0, 2 - a_category] > 1 / 3
     worker.store.close()
 
 
@@ -309,20 +324,24 @@ def test_optimizer_publication_failure_rolls_back_weights(league):
     assert store.get_entry(a.id).update_count == 0
 
 
-def test_combining_independently_reset_batches_never_joins_episodes(league):
-    from keisei.training.match_utils import _combine_rollouts
+def test_padding_between_waves_never_trains_as_part_of_the_next_game(league):
     store, a, _ = league
-    first = rollout()
-    first.dones.zero_()
-    first.rewards.zero_()
-    first.observations.fill_(11.)
-    second = rollout()
-    second.observations.fill_(22.)
+    data = MatchRollout(
+        observations=torch.tensor([[[11.]], [[99.]], [[22.]], [[33.]]]),
+        actions=torch.zeros((4, 1), dtype=torch.long),
+        rewards=torch.tensor([[1.], [0.], [0.], [1.]]),
+        dones=torch.tensor([[True], [False], [False], [True]]),
+        terminated=torch.tensor([[True], [False], [False], [True]]),
+        legal_masks=torch.ones((4, 1, 2), dtype=torch.bool),
+        perspective=torch.tensor([[0], [-1], [0], [1]]),
+        log_probs=torch.tensor([[-.1], [0.], [-.2], [-.3]]),
+    )
     trainer = trainer_for(store)
-    trainer.record_match(a.id, _combine_rollouts([first, second]), 0)
+    trainer.record_match(a.id, data, 0)
     observations, _, rewards, _, _ = trainer._prepare_batch(a.id, 'cpu')
-    assert observations.flatten().tolist() == [22., 22.]
-    assert rewards.tolist() == [-1., -1.]
+    assert observations.flatten().tolist() == [11., 22.]
+    assert rewards.tolist() == [1., -1.]
+    torch.testing.assert_close(trainer._prepared_log_probs, torch.tensor([-.1, -.2]))
 
 
 def test_failed_cpu_update_preserves_committed_optimizer_momentum(league):

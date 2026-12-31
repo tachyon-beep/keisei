@@ -152,6 +152,13 @@ def test_native_boundary_truncation_bootstraps_terminal_board_and_preserves_paus
     assert results[-1].truncated.tolist() == [True, False]
     actor, critic = batches[0]
     assert critic is None, "Truncated games do not have W/D/L outcomes"
+    from keisei.db import read_metrics_since
+
+    row, = read_metrics_since(loop.db_path, 0)
+    assert row["truncation_rate"] == 1
+    assert row["value_label_coverage"] == 0
+    assert row["value_loss"] is None and row["value_ece"] is None
+    assert row["score_loss"] is not None
     truncated_row = actor["dones"].bool() & ~actor["terminated"].bool()
     assert truncated_row.sum().item() == 1
     assert actor["env_ids"][truncated_row].tolist() == [0]

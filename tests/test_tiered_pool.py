@@ -9,6 +9,7 @@ import torch
 from keisei.config import (
     DynamicConfig,
     FrontierStaticConfig,
+    GauntletConfig,
     HistoricalLibraryConfig,
     LeagueConfig,
     RecentFixedConfig,
@@ -295,6 +296,34 @@ class TestOnEpochEndHistoricalRefresh:
 
         store.close()
 
+    @pytest.mark.parametrize(
+        ("mode", "tournament_enabled", "gauntlet_enabled", "expected_slot_epoch"),
+        [
+            ("sidecar", True, True, 1),
+            ("sidecar", True, False, 4),
+            ("sidecar", False, True, 4),
+            ("in_process", True, True, 4),
+        ],
+    )
+    def test_only_due_sidecar_benchmark_defers_slot_selection_to_dispatcher(
+        self, tmp_path, mode, tournament_enabled, gauntlet_enabled, expected_slot_epoch,
+    ):
+        db = str(tmp_path / "pool.db")
+        init_db(db)
+        with OpponentStore(db, str(tmp_path / "league")) as store:
+            pool = TieredPool(store, LeagueConfig(
+                tournament_enabled=tournament_enabled, tournament_mode=mode,
+                history=HistoricalLibraryConfig(slots=1, refresh_interval_epochs=2, min_epoch_for_selection=1),
+                gauntlet=GauntletConfig(enabled=gauntlet_enabled, interval_epochs=4),
+            ))
+            model = torch.nn.Linear(1, 1)
+            pool.snapshot_learner(model, "resnet", {}, epoch=1)
+            pool.on_epoch_end(2)
+            assert pool.get_historical_slots()[0].actual_epoch == 1
+            pool.snapshot_learner(model, "resnet", {}, epoch=4)
+            pool.on_epoch_end(4)
+            assert pool.get_historical_slots()[0].actual_epoch == expected_slot_epoch
+
     def test_refresh_at_valid_epoch(self, pool_setup):
         """Historical refresh fires at epochs meeting both interval and min_epoch."""
         pool, store, _ = pool_setup
@@ -313,7 +342,6 @@ class TestGauntletIntegration:
         assert isinstance(pool.gauntlet, HistoricalGauntlet)
 
     def test_gauntlet_not_created_when_disabled(self, tmp_path):
-        from keisei.config import GauntletConfig
         db_path = str(tmp_path / "pool.db")
         init_db(db_path)
         league_dir = tmp_path / "league"

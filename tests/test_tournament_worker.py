@@ -526,9 +526,16 @@ class TestLifecycle:
         worker.run()
         assert worker._pairings_done == 0
 
+    @pytest.mark.parametrize("legacy_queue", [False, True])
     def test_startup_sweep_resets_own_pairings(
-        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig, legacy_queue: bool,
     ) -> None:
+        if legacy_queue:
+            conn = _connect(db)
+            try:
+                conn.executescript("DROP TABLE tournament_gauntlet_slots; DROP TABLE tournament_gauntlet_queue;")
+            finally:
+                conn.close()
         ids = _seed_entries(db)
         _set_current_epoch(db, 5)
         enqueue_pairings(

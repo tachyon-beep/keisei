@@ -1,4 +1,4 @@
-"""SL data preparation: parse game records, encode positions, write shards."""
+"""SL data preparation: parse game records, replay positions, write shards."""
 
 from __future__ import annotations
 
@@ -7,20 +7,19 @@ import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from keisei.sl.dataset import OBS_SIZE, SCORE_NORMALIZATION, write_shard
-from keisei.sl.parsers import (
-    CSAParser,
-    GameFilter,
-    GameOutcome,
-    GameParser,
-    GameRecord,
-    SFENParser,
-)
+from keisei.sl.parsers import CSAParser, GameFilter, GameParser, SFENParser
+
+if TYPE_CHECKING:
+    from shogi_gym import ReplayResult
 
 logger = logging.getLogger(__name__)
+
 
 def _build_parser_registry() -> dict[str, GameParser]:
     """Build a parser registry mapping file extensions to parser instances."""
@@ -34,21 +33,52 @@ def _build_parser_registry() -> dict[str, GameParser]:
     return registry
 
 
-def _iter_records_safe(parser: GameParser, game_file: Path) -> Iterator[GameRecord | None]:
-    """Yield records from parser, logging per-record errors without discarding prior results."""
-    try:
-        it = parser.parse(game_file)
-        while True:
-            try:
-                yield next(it)
-            except StopIteration:
-                return
-            except Exception:
-                logger.exception("Failed to parse a record in %s — skipping record", game_file)
-                yield None
-    except Exception:
-        logger.exception("Failed to open/parse %s — skipping file", game_file)
-        yield None
+def _game_files(sources: list[str], parsers: dict[str, GameParser]) -> Iterator[Path]:
+    for source in sources:
+        path = Path(source)
+        if path.is_dir():
+            yield from sorted(p for p in path.iterdir() if p.suffix.lower() in parsers and p.is_file())
+        elif path.is_file() and path.suffix.lower() in parsers:
+            yield path
+        else:
+            logger.warning("Skipping missing or unsupported game source: %s", path)
+
+
+def _write_game(directory: Path, game: ReplayResult, positions: int, shard_size: int) -> int:
+    """Write only complete replays, with memory bounded by game rather than shard size."""
+    obs = game.observations.reshape(-1, OBS_SIZE)
+    scores = np.divide(game.material_balance, SCORE_NORMALIZATION, dtype=np.float32)
+    offset = 0
+    while offset < len(obs):
+        shard, used = divmod(positions, shard_size)
+        count = min(shard_size - used, len(obs) - offset)
+        batch = slice(offset, offset + count)
+        write_shard(
+            directory / f"shard_{shard:03d}.bin",
+            obs[batch],
+            game.policy_targets[batch],
+            game.value_targets[batch],
+            scores[batch],
+            append=used > 0,
+        )
+        positions += count
+        offset += count
+    return positions
+
+
+def _publish(directory: Path, output: Path, metadata: dict[str, object]) -> None:
+    """Keep the previous run intact until staging succeeds; fail closed during replacement."""
+    manifest = directory / "shard_meta.json"
+    manifest.write_text(json.dumps(metadata, indent=2) + "\n")
+    marker = directory / "incomplete.json"
+    marker.write_text('{"incomplete": true}\n')
+    marker.replace(output / manifest.name)
+    for old in output.glob("shard_*.bin"):
+        if not (directory / old.name).exists():
+            old.unlink()
+    for shard in directory.glob("shard_*.bin"):
+        shard.replace(output / shard.name)
+    manifest.replace(output / manifest.name)
 
 
 def prepare_sl_data(
@@ -57,189 +87,73 @@ def prepare_sl_data(
     min_ply: int = 40,
     min_rating: int | None = None,
     shard_size: int = 100_000,
+    max_ply: int = 500,
 ) -> None:
-    """Parse game records, encode positions, and write shards.
+    """Replay accepted records with the KataGo observation and spatial action encoders.
 
-    For initial implementation, positions are encoded as flat observation
-    tensors using the Rust VecEnv. This requires the shogi-gym native module.
-
-    NOTE: For production scale, parallelize via multiprocessing or Rust rayon.
-    This implementation is single-threaded for correctness validation.
+    ``max_ply`` sets the move-count feature scale, as in VecEnv. Unlike a live
+    training environment, replay does not truncate longer expert records.
     """
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Remove stale shards/metadata from prior runs to prevent SLDataset from
-    # loading old data when the new run produces fewer shards.
-    for stale in output_path.glob("shard_*.bin"):
-        stale.unlink()
-    stale_meta = output_path / "shard_meta.json"
-    if stale_meta.exists():
-        stale_meta.unlink()
+    if shard_size < 1:
+        raise ValueError("shard_size must be positive")
+    if not 1 <= max_ply <= 65535:
+        raise ValueError("max_ply must be between 1 and 65535")
+    try:
+        from shogi_gym import replay_game
+    except ImportError as exc:
+        raise RuntimeError(
+            "SL preparation requires shogi_gym.replay_game. Build/install the native module "
+            "from shogi-engine/crates/shogi-gym with maturin develop --release."
+        ) from exc
 
     parsers = _build_parser_registry()
     game_filter = GameFilter(min_ply=min_ply, min_rating=min_rating)
-
-    # Collect all game files
-    game_files: list[Path] = []
-    for source in game_sources:
-        source_path = Path(source)
-        if source_path.is_file():
-            game_files.append(source_path)
-        elif source_path.is_dir():
-            for ext in parsers:
-                # Path.glob() is case-sensitive on Linux; collect both
-                # lowercase and uppercase variants to avoid missing files
-                # like game.CSA or game.SFEN.
-                game_files.extend(sorted(source_path.glob(f"*{ext}")))
-                upper = ext.upper()
-                if upper != ext:
-                    game_files.extend(sorted(source_path.glob(f"*{upper}")))
-
-    logger.info("Found %d game files across %d sources", len(game_files), len(game_sources))
-
-    # Accumulate positions into shard buffers
-    observations: list[np.ndarray] = []
-    policy_targets: list[int] = []
-    value_targets: list[int] = []
-    score_targets: list[float] = []
-    shard_idx = 0
-    games_parsed = 0
-    games_skipped = 0
-
-    # Warn loudly about placeholder data
-    logger.warning(
-        "*** PLACEHOLDER MODE: observations are all-zeros, policy targets are all-zeros. ***\n"
-        "    Shards produced are structurally valid but semantically useless for training.\n"
-        "    Full observation/policy encoding requires the Rust engine (shogi-gym).\n"
-        "    Use these shards ONLY for pipeline testing, NOT for model training."
-    )
-
-    parse_errors = 0
-    for game_file in game_files:
-        ext = game_file.suffix.lower()
-        parser = parsers.get(ext)
-        if parser is None:
-            logger.warning("No parser for extension '%s', skipping %s", ext, game_file)
-            continue
-
-        for record in _iter_records_safe(parser, game_file):
-            if record is None:
-                parse_errors += 1
-                continue
-            if not game_filter.accepts(record):
-                games_skipped += 1
-                continue
-
-            games_parsed += 1
-
-            # Determine W/D/L target and score for each position
-            for i, move in enumerate(record.moves):
-                # Side-to-move perspective: even moves = Black, odd = White
-                is_black_to_move = i % 2 == 0
-
-                if record.outcome == GameOutcome.WIN_BLACK:
-                    value_cat = 0 if is_black_to_move else 2  # W or L
-                    raw_score = 1.0 if is_black_to_move else -1.0
-                elif record.outcome == GameOutcome.WIN_WHITE:
-                    value_cat = 2 if is_black_to_move else 0
-                    raw_score = -1.0 if is_black_to_move else 1.0
-                else:
-                    value_cat = 1  # Draw
-                    raw_score = 0.0
-
-                # NOTE: observation encoding and policy target encoding
-                # require the Rust engine to replay the position from SFEN.
-                # For this initial implementation, we store placeholder
-                # observations. A full implementation would:
-                #   1. Create a GameState from the starting SFEN
-                #   2. Replay moves to reach this position
-                #   3. Generate observation via KataGoObservationGenerator
-                #   4. Encode the played move via SpatialActionMapper
-                #
-                # This placeholder allows testing the shard write/read pipeline
-                # without requiring the Rust engine.
-                obs = np.zeros(OBS_SIZE, dtype=np.float32)  # placeholder
-                policy_target = 0  # placeholder
-
-                observations.append(obs)
-                policy_targets.append(policy_target)
-                value_targets.append(value_cat)
-                # FIXME(keisei-8ad9dd8509): score_targets use game outcome (±1/76 ≈ ±0.013),
-                # not material difference. The score head will learn near-zero targets from
-                # this data. Real material scoring requires Rust replay of positions to compute
-                # material_balance() at each move. This placeholder is structurally correct
-                # (valid shard format) but semantically wrong for score head training.
-                score_targets.append(raw_score / SCORE_NORMALIZATION)
-
-                # Flush inside the per-move loop so shard_size is a true cap,
-                # not a post-game threshold.
-                if len(observations) >= shard_size:
-                    _flush_shard(
-                        output_path,
-                        shard_idx,
-                        observations,
-                        policy_targets,
-                        value_targets,
-                        score_targets,
+    games = positions = filtered = parse_errors = replay_errors = 0
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output, prefix=".prepare-") as staging:
+        directory = Path(staging)
+        for path in _game_files(game_sources, parsers):
+            parser = parsers[path.suffix.lower()]
+            for number, record in enumerate(parser.parse_records(path), 1):
+                if record is None:
+                    parse_errors += 1
+                    continue
+                if not game_filter.accepts(record):
+                    filtered += 1
+                    continue
+                try:
+                    game = replay_game(
+                        record.start_position,
+                        [move.move_usi for move in record.moves],
+                        record.outcome.value,
+                        max_ply=max_ply,
                     )
-                    shard_idx += 1
-                    observations.clear()
-                    policy_targets.clear()
-                    value_targets.clear()
-                    score_targets.clear()
+                except ValueError as exc:
+                    logger.warning("Skipping %s record %d during replay: %s", path, number, exc)
+                    replay_errors += 1
+                    continue
+                positions = _write_game(directory, game, positions, shard_size)
+                games += 1
 
-    # Flush remaining
-    if observations:
-        _flush_shard(
-            output_path,
-            shard_idx,
-            observations,
-            policy_targets,
-            value_targets,
-            score_targets,
-        )
-        shard_idx += 1
-
-    # Write shard metadata so downstream consumers can detect placeholder data.
-    meta_path = output_path / "shard_meta.json"
-    meta = {
-        "placeholder": True,
-        "num_shards": shard_idx,
-        "num_games": games_parsed,
-    }
-    tmp_meta = meta_path.with_suffix(".json.tmp")
-    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n")
-    tmp_meta.rename(meta_path)
-    logger.info("Wrote %s (placeholder=%s)", meta_path, meta["placeholder"])
-
+        shards = (positions + shard_size - 1) // shard_size
+        _publish(directory, output, {
+            "placeholder": False,
+            "num_shards": shards,
+            "num_games": games,
+            "num_positions": positions,
+            "num_filtered": filtered,
+            "parse_errors": parse_errors,
+            "replay_errors": replay_errors,
+            "observation_mode": "katago",
+            "action_mode": "spatial",
+            "max_ply": max_ply,
+            "score_normalization": SCORE_NORMALIZATION,
+        })
     logger.info(
-        "Prepared %d shards from %d games (%d skipped by filter, %d parse errors)",
-        shard_idx,
-        games_parsed,
-        games_skipped,
-        parse_errors,
+        "Prepared %d positions in %d shards from %d games (%d filtered, %d parse errors, %d replay errors)",
+        positions, shards, games, filtered, parse_errors, replay_errors,
     )
-
-
-def _flush_shard(
-    output_path: Path,
-    shard_idx: int,
-    observations: list[np.ndarray],
-    policy_targets: list[int],
-    value_targets: list[int],
-    score_targets: list[float],
-) -> None:
-    n = len(observations)
-    shard_path = output_path / f"shard_{shard_idx:03d}.bin"
-    write_shard(
-        shard_path,
-        np.array(observations, dtype=np.float32),
-        np.array(policy_targets, dtype=np.int64),
-        np.array(value_targets, dtype=np.int64),
-        np.array(score_targets, dtype=np.float32),
-    )
-    logger.info("Wrote shard %s with %d positions", shard_path.name, n)
 
 
 def main() -> None:
@@ -263,6 +177,7 @@ def main() -> None:
     parser.add_argument("--min-ply", type=int, default=40)
     parser.add_argument("--min-rating", type=int, default=None)
     parser.add_argument("--shard-size", type=int, default=100_000)
+    parser.add_argument("--max-ply", type=int, default=500, help="Match the PPO move-count feature scale")
     args = parser.parse_args()
 
     prepare_sl_data(
@@ -271,6 +186,7 @@ def main() -> None:
         min_ply=args.min_ply,
         min_rating=args.min_rating,
         shard_size=args.shard_size,
+        max_ply=args.max_ply,
     )
 
 

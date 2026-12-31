@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from keisei.db._connection import _connect
+from keisei.db.metrics import insert_metrics
 
 DDL = """
 CREATE TABLE IF NOT EXISTS training_state (
@@ -136,30 +137,7 @@ def write_epoch_summary(
     conn = _connect(db_path)
     try:
         conn.execute("BEGIN")
-        # 1. Metrics INSERT
-        conn.execute(
-            """INSERT INTO metrics (epoch, step, policy_loss, value_loss, entropy,
-               win_rate, loss_rate, black_win_rate, white_win_rate, draw_rate,
-               truncation_rate, avg_episode_length,
-               gradient_norm, episodes_completed)
-               VALUES (:epoch, :step, :policy_loss, :value_loss, :entropy,
-               :win_rate, :loss_rate, :black_win_rate, :white_win_rate, :draw_rate,
-               :truncation_rate, :avg_episode_length,
-               :gradient_norm, :episodes_completed)""",
-            {
-                "epoch": metrics.get("epoch", 0), "step": metrics.get("step", 0),
-                "policy_loss": metrics.get("policy_loss"), "value_loss": metrics.get("value_loss"),
-                "entropy": metrics.get("entropy"), "win_rate": metrics.get("win_rate"),
-                "loss_rate": metrics.get("loss_rate"),
-                "black_win_rate": metrics.get("black_win_rate"),
-                "white_win_rate": metrics.get("white_win_rate"),
-                "draw_rate": metrics.get("draw_rate"),
-                "truncation_rate": metrics.get("truncation_rate"),
-                "avg_episode_length": metrics.get("avg_episode_length"),
-                "gradient_norm": metrics.get("gradient_norm"),
-                "episodes_completed": metrics.get("episodes_completed"),
-            },
-        )
+        insert_metrics(conn, metrics)
         # 2. Training progress UPDATE
         parts = ["current_epoch = ?", "current_step = ?",
                  "heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"]

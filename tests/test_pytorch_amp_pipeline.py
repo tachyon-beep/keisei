@@ -152,8 +152,7 @@ class TestPPOWithValueAdapter:
         assert not torch.equal(score_before, model.score_fc2.weight.data), \
             "Score head not updated via adapter"
 
-    def test_adapter_score_loss_is_zero_in_metrics(self):
-        """When adapter is used, score_loss metric should be 0.0 (adapter combines them)."""
+    def test_adapter_reports_material_loss_separately(self):
         model = _small_model()
         ppo = KataGoPPOAlgorithm(
             KataGoPPOParams(epochs_per_batch=1), model
@@ -163,8 +162,7 @@ class TestPPOWithValueAdapter:
 
         metrics = ppo.update(buf, torch.zeros(4), value_adapter=adapter)
 
-        # The adapter path sets score_loss = tensor(0.0) for metrics tracking
-        assert metrics["score_loss"] == 0.0
+        assert metrics["score_loss"] > 0.0
 
 
 # ---------------------------------------------------------------------------

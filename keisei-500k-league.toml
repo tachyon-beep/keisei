@@ -83,7 +83,7 @@ tournament_enabled = true
 tournament_mode = "sidecar"
 tournament_device = "cuda:1"
 tournament_num_envs = 64
-tournament_games_per_match = 3    # best-of-3
+tournament_games_per_match = 4    # two games per color
 tournament_k_factor = 16.0
 tournament_pause_seconds = 1.0
 
@@ -98,7 +98,7 @@ min_coverage_ratio = 1.0        # all models play each round
 
 [league.concurrency]
 parallel_matches = 64        # 190 pairings / 64 = 3 waves per round
-envs_per_match = 4          # best-of-3 needs 3 games; 4 = minimal overshoot
+envs_per_match = 4          # one color-balanced match per wave
 total_envs = 256            # 64 × 4
 max_resident_models = 22    # pool has 20 entries max; 22 keeps entire pool in LRU cache
 

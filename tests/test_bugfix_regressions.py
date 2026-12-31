@@ -246,7 +246,7 @@ class TestShardSortOrder:
             # Write exactly 1 record per shard
             shard.write_bytes(b"\x00" * RECORD_SIZE)
 
-        dataset = SLDataset(tmp_path, allow_placeholder=True)
+        dataset = SLDataset(tmp_path)
         shard_names = [s[0].name for s in dataset.shards]
         assert shard_names == [
             "shard_009.bin", "shard_010.bin", "shard_011.bin", "shard_100.bin"

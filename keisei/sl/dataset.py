@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
 # Per-position record layout in shard:
@@ -45,28 +46,27 @@ assert _SHARD_DTYPE.itemsize == RECORD_SIZE  # verify layout matches
 
 def write_shard(
     path: Path,
-    observations: np.ndarray,
-    policy_targets: np.ndarray,
-    value_targets: np.ndarray,
-    score_targets: np.ndarray,
+    observations: NDArray[np.float32],
+    policy_targets: NDArray[np.int64],
+    value_targets: NDArray[np.int64],
+    score_targets: NDArray[np.float32],
+    *,
+    append: bool = False,
 ) -> None:
-    """Write positions to a binary shard file in a single I/O operation.
-
-    Uses a numpy structured array to eliminate the per-record Python loop.
-    The resulting binary layout is identical to the original per-record writes.
-    """
+    """Write one batch of positions, optionally extending a staged shard."""
+    if observations.ndim != 2 or observations.shape[1] != OBS_SIZE:
+        raise ValueError(f"expected observations with shape (N, {OBS_SIZE}), got {observations.shape}")
     n = observations.shape[0]
-    assert observations.shape == (n, OBS_SIZE)
-    assert policy_targets.shape == (n,)
-    assert value_targets.shape == (n,)
-    assert score_targets.shape == (n,)
+    if any(target.shape != (n,) for target in (policy_targets, value_targets, score_targets)):
+        raise ValueError(f"expected one policy, value and score target per position ({n},)")
 
     buf = np.empty(n, dtype=_SHARD_DTYPE)
-    buf["obs"] = observations.astype(np.float32)
-    buf["policy"] = policy_targets.astype(np.int64)
-    buf["value"] = value_targets.astype(np.int64)
-    buf["score"] = score_targets.astype(np.float32)
-    buf.tofile(path)
+    buf["obs"] = observations
+    buf["policy"] = policy_targets
+    buf["value"] = value_targets
+    buf["score"] = score_targets
+    with path.open("ab" if append else "wb") as file:
+        buf.tofile(file)
 
 
 class SLDataset(Dataset[dict[str, torch.Tensor]]):
@@ -76,13 +76,12 @@ class SLDataset(Dataset[dict[str, torch.Tensor]]):
         self,
         data_dir: Path,
         max_cache_size: int = 16,
-        allow_placeholder: bool = False,
     ) -> None:
         if max_cache_size < 1:
             raise ValueError(f"max_cache_size must be >= 1, got {max_cache_size}")
 
-        # Guard: refuse to load placeholder shards unless explicitly allowed.
         meta_path = data_dir / "shard_meta.json"
+        meta: dict[str, object] = {}
         if meta_path.exists():
             try:
                 meta = json.loads(meta_path.read_bytes())
@@ -90,13 +89,15 @@ class SLDataset(Dataset[dict[str, torch.Tensor]]):
                 raise ValueError(
                     f"Corrupt shard_meta.json at {meta_path}: {exc}"
                 ) from exc
-            if meta.get("placeholder", False) and not allow_placeholder:
+            if not isinstance(meta, dict):
+                raise ValueError(f"Expected a JSON object in {meta_path}")
+            if meta.get("placeholder"):
                 raise ValueError(
-                    f"Shard directory {data_dir} contains placeholder data "
-                    f"(shard_meta.json has placeholder=true). These shards have "
-                    f"all-zero observations and are not suitable for training. "
-                    f"Pass allow_placeholder=True to override for pipeline testing."
+                    f"Shard directory {data_dir} contains legacy placeholder data with all-zero observations. "
+                    "Regenerate it with keisei-prepare-sl before training."
                 )
+            if meta.get("incomplete"):
+                raise ValueError(f"Incomplete shard set in {data_dir}; rerun keisei-prepare-sl")
 
         self.data_dir = data_dir
         self.shards: list[tuple[Path, int]] = []
@@ -112,10 +113,8 @@ class SLDataset(Dataset[dict[str, torch.Tensor]]):
             file_size = shard_path.stat().st_size
             remainder = file_size % RECORD_SIZE
             if remainder != 0:
-                logger.warning(
-                    "Shard %s has %d trailing bytes (file_size=%d, record_size=%d) "
-                    "— possible corruption or interrupted write",
-                    shard_path.name, remainder, file_size, RECORD_SIZE,
+                raise ValueError(
+                    f"Corrupt shard {shard_path}: {remainder} trailing bytes after complete records"
                 )
             n_positions = file_size // RECORD_SIZE
             if n_positions > 0:
@@ -123,8 +122,11 @@ class SLDataset(Dataset[dict[str, torch.Tensor]]):
                 total += n_positions
                 self._cumulative.append(total)
 
+        for key, actual in (("num_shards", len(self.shards)), ("num_positions", total)):
+            if key in meta and meta[key] != actual:
+                raise ValueError(f"{meta_path} declares {key}={meta[key]}, found {actual}")
         self._total = total
-        self._mmap_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
+        self._mmap_cache: OrderedDict[Path, NDArray[np.uint8]] = OrderedDict()
         self._max_cache_size = max_cache_size
 
         if len(self.shards) > max_cache_size:
@@ -137,7 +139,7 @@ class SLDataset(Dataset[dict[str, torch.Tensor]]):
     def __len__(self) -> int:
         return self._total
 
-    def _get_mmap(self, path: Path) -> np.ndarray:
+    def _get_mmap(self, path: Path) -> NDArray[np.uint8]:
         if path in self._mmap_cache:
             self._mmap_cache.move_to_end(path)
             return self._mmap_cache[path]

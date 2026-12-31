@@ -7,8 +7,10 @@ database in WAL mode.
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any, Literal
 
 from keisei.db._connection import _connect
 
@@ -33,6 +35,27 @@ CREATE INDEX IF NOT EXISTS idx_pairing_queue_round
 CREATE INDEX IF NOT EXISTS idx_pairing_queue_staleness
     ON tournament_pairing_queue (status, enqueued_epoch);
 
+CREATE TABLE IF NOT EXISTS tournament_gauntlet_queue (
+    epoch             INTEGER PRIMARY KEY,
+    learner_entry_id  INTEGER NOT NULL REFERENCES league_entries(id),
+    games_per_matchup INTEGER NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    worker_id         TEXT,
+    claimed_at        TEXT,
+    completed_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_gauntlet_queue_pending
+    ON tournament_gauntlet_queue (status, epoch);
+CREATE TABLE IF NOT EXISTS tournament_gauntlet_slots (
+    epoch               INTEGER NOT NULL REFERENCES tournament_gauntlet_queue(epoch),
+    slot_index          INTEGER NOT NULL,
+    historical_entry_id INTEGER NOT NULL REFERENCES league_entries(id),
+    target_epoch        INTEGER NOT NULL,
+    actual_epoch        INTEGER NOT NULL,
+    selection_mode      TEXT NOT NULL,
+    PRIMARY KEY (epoch, slot_index)
+);
+
 CREATE TABLE IF NOT EXISTS tournament_worker_heartbeat (
     worker_id      TEXT PRIMARY KEY,
     pid            INTEGER NOT NULL,
@@ -53,6 +76,14 @@ class ClaimedPairing:
     worker_id: str
     status: str
     enqueued_epoch: int
+
+
+@dataclass(frozen=True)
+class ClaimedGauntlet:
+    epoch: int
+    learner_entry_id: int
+    games_per_matchup: int
+    slots: list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -279,29 +310,115 @@ def get_active_queue_depth(db_path: str) -> int:
 def reset_stale_playing(
     db_path: str, *, worker_id: str | None = None,
 ) -> int:
-    """Reset 'playing' pairings back to 'pending' for crash recovery.
+    """Requeue interrupted pairings and gauntlets, optionally for just one worker."""
+    conn = _connect(db_path)
+    try:
+        # Standalone workers can restart against a pre-gauntlet DB before
+        # the trainer has called init_db. Only install additive queue DDL.
+        conn.executescript(DDL)
+        with conn:
+            count = 0
+            for table in ("tournament_pairing_queue", "tournament_gauntlet_queue"):
+                cur = conn.execute(
+                    f"UPDATE {table} "
+                    "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
+                    "WHERE status = 'playing' AND (? IS NULL OR worker_id = ?)",
+                    (worker_id, worker_id),
+                )
+                count += cur.rowcount
+            return count
+    finally:
+        conn.close()
 
-    If ``worker_id`` is given, only reset pairings claimed by that worker.
-    Otherwise reset ALL playing pairings (used when recovering from unknown
-    worker crashes). Returns the number of rows reset.
+
+# ── Historical gauntlets ─────────────────────────────────────────────
+
+
+def gauntlet_scheduled(conn: sqlite3.Connection, epoch: int) -> bool:
+    """Check under the trainer's writer reservation, before creating a checkpoint."""
+    return conn.execute(
+        "SELECT 1 FROM tournament_gauntlet_queue WHERE epoch = ? "
+        "UNION ALL SELECT 1 FROM gauntlet_results WHERE epoch = ? LIMIT 1",
+        (epoch, epoch),
+    ).fetchone() is not None
+
+
+def enqueue_gauntlet(
+    conn: sqlite3.Connection, *, epoch: int, learner_entry_id: int,
+    games_per_matchup: int, num_slots: int,
+) -> None:
+    """Pin the learner and slot assignments in the trainer's snapshot transaction."""
+    conn.execute(
+        "INSERT INTO tournament_gauntlet_queue (epoch, learner_entry_id, games_per_matchup) "
+        "VALUES (?, ?, ?)",
+        (epoch, learner_entry_id, games_per_matchup),
+    )
+    conn.execute(
+        "INSERT INTO tournament_gauntlet_slots "
+        "(epoch, slot_index, historical_entry_id, target_epoch, actual_epoch, selection_mode) "
+        "SELECT ?, slot_index, entry_id, target_epoch, actual_epoch, selection_mode "
+        "FROM historical_library WHERE slot_index < ? AND entry_id IS NOT NULL",
+        (epoch, num_slots),
+    )
+
+
+def claim_next_gauntlet(db_path: str, *, worker_id: str) -> ClaimedGauntlet | None:
+    """Claim a whole benchmark, never subject to round-robin staleness or depth.
+
+    After a worker restart, only replay slots whose result and Elo update
+    did not commit. The live historical library may already have moved on.
     """
     conn = _connect(db_path)
     try:
         with conn:
-            if worker_id is not None:
-                cur = conn.execute(
-                    "UPDATE tournament_pairing_queue "
+            row = conn.execute(
+                "UPDATE tournament_gauntlet_queue "
+                "SET status = 'playing', worker_id = ?, claimed_at = ? "
+                "WHERE epoch = (SELECT epoch FROM tournament_gauntlet_queue "
+                "WHERE status = 'pending' ORDER BY epoch LIMIT 1) "
+                "RETURNING epoch, learner_entry_id, games_per_matchup",
+                (worker_id, _now_iso()),
+            ).fetchone()
+            if row is None:
+                return None
+            slots = conn.execute(
+                "SELECT slot_index, historical_entry_id AS entry_id, "
+                "target_epoch, actual_epoch, selection_mode "
+                "FROM tournament_gauntlet_slots s WHERE epoch = ? AND NOT EXISTS ("
+                "SELECT 1 FROM gauntlet_results r WHERE r.epoch = s.epoch "
+                "AND r.entry_id = ? AND r.historical_slot = s.slot_index) "
+                "ORDER BY slot_index",
+                (row["epoch"], row["learner_entry_id"]),
+            )
+            return ClaimedGauntlet(
+                epoch=row["epoch"], learner_entry_id=row["learner_entry_id"],
+                games_per_matchup=row["games_per_matchup"],
+                slots=[dict(slot) for slot in slots],
+            )
+    finally:
+        conn.close()
+
+
+def finish_gauntlet(
+    db_path: str, *, epoch: int, worker_id: str, status: Literal["pending", "done", "failed"],
+) -> None:
+    """Finish a claim or release it after a graceful interruption."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            if status == "pending":
+                conn.execute(
+                    "UPDATE tournament_gauntlet_queue "
                     "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
-                    "WHERE status = 'playing' AND worker_id = ?",
-                    (worker_id,),
+                    "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
+                    (epoch, worker_id),
                 )
             else:
-                cur = conn.execute(
-                    "UPDATE tournament_pairing_queue "
-                    "SET status = 'pending', worker_id = NULL, claimed_at = NULL "
-                    "WHERE status = 'playing'",
+                conn.execute(
+                    "UPDATE tournament_gauntlet_queue SET status = ?, completed_at = ? "
+                    "WHERE epoch = ? AND worker_id = ? AND status = 'playing'",
+                    (status, _now_iso(), epoch, worker_id),
                 )
-            return cur.rowcount
     finally:
         conn.close()
 

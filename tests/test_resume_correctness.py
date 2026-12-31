@@ -110,20 +110,35 @@ def test_sl_bootstrap_contains_restored_weights(config: AppConfig):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_resume_preserves_seat_relative_entropy(config: AppConfig, legacy: bool):
+def test_resume_preserves_run_wide_entropy(config: AppConfig, legacy: bool):
     loop = _loop(config)
     loop._rotate_seat(49)
     loop.epoch = 55
     if legacy:
-        _save_legacy_checkpoint(loop, epoch=55)
+        path = _save_legacy_checkpoint(loop, epoch=55)
+        checkpoint = torch.load(path, weights_only=True)
+        checkpoint["training_state"] = {"warmup_epochs": 60}
+        torch.save(checkpoint, path)
     else:
         loop.run(num_epochs=1, steps_per_epoch=2)
-    expected = [loop.ppo.get_entropy_coeff(epoch) for epoch in (55, 59, 60, 65, 80)]
 
     resumed = _loop(config)
 
-    assert resumed.ppo.warmup_epochs == 60
-    assert [resumed.ppo.get_entropy_coeff(epoch) for epoch in (55, 59, 60, 65, 80)] == expected
+    assert resumed.ppo.get_entropy_coeff(resumed.epoch) == resumed.ppo.params.lambda_entropy
+
+
+def test_five_epoch_seats_reach_the_200_epoch_decay_target(config: AppConfig):
+    params = dict(config.training.algorithm_params)
+    params.update(rl_warmup={"epochs": 50, "entropy_bonus": 0.05}, entropy_decay_epochs=200)
+    loop = _loop(dataclasses.replace(
+        config, training=dataclasses.replace(config.training, algorithm_params=params),
+        league=dataclasses.replace(config.league, epochs_per_seat=5),
+    ))
+    for epoch in (4, 49, 149, 249):
+        loop._rotate_seat(epoch)
+    assert loop.ppo.get_entropy_coeff(50) == pytest.approx(0.05)
+    assert loop.ppo.get_entropy_coeff(150) == pytest.approx(0.03)
+    assert loop.ppo.get_entropy_coeff(250) == pytest.approx(0.01)
 
 
 def test_resume_uses_checkpoint_identity_when_db_has_later_rotation(config: AppConfig):

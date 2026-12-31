@@ -34,6 +34,7 @@ class GameOutcomeTracker:
         self._histories: list[list[tuple[torch.Tensor, int]]] = [[] for _ in range(num_envs)]
         self._completed_observations: list[torch.Tensor] = []
         self._completed_categories: list[int] = []
+        self._discarded_positions = 0
 
     def _validate_players(self, players: NDArray[np.integer[Any]]) -> None:
         if players.shape != (self.num_envs,) or not np.isin(players, [0, 1]).all():
@@ -83,10 +84,18 @@ class GameOutcomeTracker:
                     category = 0 if own_reward > 0 else 2 if own_reward < 0 else 1
                     self._completed_observations.append(observation)
                     self._completed_categories.append(category)
+            else:
+                self._discarded_positions += len(self._histories[env_id])
             self._histories[env_id].clear()
+
+    @property
+    def resolved_positions(self) -> tuple[int, int]:
+        """Labelled and truncated decisions since the last pop, excluding live games."""
+        return len(self._completed_categories), self._discarded_positions
 
     def pop_completed(self) -> GameOutcomeBatch | None:
         """Consume completed observations once, retaining unfinished games."""
+        self._discarded_positions = 0
         if not self._completed_observations:
             return None
         batch = GameOutcomeBatch(

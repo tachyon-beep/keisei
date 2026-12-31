@@ -6,12 +6,14 @@ from shogi_gym._native import (
     DefaultActionMapper,
     DefaultObservationGenerator,
     KataGoObservationGenerator,
+    ReplayResult,
     ResetResult,
     SpatialActionMapper,
     SpectatorEnv,
     StepMetadata,
     StepResult,
     VecEnv,
+    replay_game,
 )
 
 
@@ -55,6 +57,8 @@ __all__ = [
     "SpatialActionMapper",
     "VecEnv",
     "SpectatorEnv",
+    "replay_game",
+    "ReplayResult",
     "StepResult",
     "ResetResult",
     "StepMetadata",

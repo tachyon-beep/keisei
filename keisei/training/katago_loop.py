@@ -554,17 +554,15 @@ class KataGoTrainingLoop:
 
         rl_warmup_epochs = rl_warmup_config.get("epochs", 0)
         rl_warmup_entropy = rl_warmup_config.get("entropy_bonus", 0.05)
-        self._original_warmup_duration = rl_warmup_epochs  # fixed; used in _rotate_seat
 
         self.ppo = KataGoPPOAlgorithm(
             ppo_params, cast("KataGoBaseModel", self._base_model), forward_model=self.model,
             warmup_epochs=rl_warmup_epochs, warmup_entropy=rl_warmup_entropy,
         )
 
-        from keisei.training.value_adapter import get_value_adapter
-        _model_contract = "multi_head" if config.model.architecture in _KATAGO_ARCHITECTURES else "scalar"
-        self.value_adapter = get_value_adapter(
-            model_contract=_model_contract,
+        from keisei.training.value_adapter import MultiHeadValueAdapter
+
+        self.value_adapter = MultiHeadValueAdapter(
             lambda_value=ppo_params.lambda_value,
             lambda_score=ppo_params.lambda_score,
             score_blend_alpha=ppo_params.score_blend_alpha,
@@ -737,6 +735,8 @@ class KataGoTrainingLoop:
                         scheduler=self.scheduler,
                         games_per_match=config.league.tournament_games_per_match,
                         priority_scorer=priority_scorer,
+                        gauntlet_config=config.league.gauntlet,
+                        historical_library=self.tiered_pool.historical_library,
                     )
 
     @property
@@ -803,15 +803,8 @@ class KataGoTrainingLoop:
                 self.global_step = meta["step"]
                 training_state = meta.get("training_state", {})
                 self._learner_entry_id = training_state.get("learner_entry_id", learner_entry_id)
-                if "warmup_epochs" in training_state:
-                    self.ppo.warmup_epochs = training_state["warmup_epochs"]
-                elif self.config.league is not None:
-                    # Older checkpoints omitted the seat-relative boundary.
-                    # Rotations occur at multiples of epochs_per_seat; the
-                    # checkpoint epoch is the next epoch to execute.
-                    seat_epochs = self.config.league.epochs_per_seat
-                    last_rotation = (self.epoch // seat_epochs) * seat_epochs
-                    self.ppo.warmup_epochs = last_rotation + self._original_warmup_duration
+                # The restored epoch indexes the run-wide schedule. Legacy
+                # warmup_epochs was a seat-relative deadline, not a duration.
             return
 
         # Fresh start — only rank 0 writes training state to DB
@@ -1632,9 +1625,19 @@ class KataGoTrainingLoop:
                 next_values = -next_values
                 self.buffer.fill_alternating_perspective_overrides()
 
-            # Materialize GPU counters to CPU once (single sync point)
-            terminated_count = int(terminated_count_t.item())
-            truncated_count = int(truncated_count_t.item())
+            # Count labelled decisions when the game ends, even if it spanned
+            # rollouts. Dividing by the current actor batch can exceed 100%.
+            labelled, discarded = outcome_tracker.resolved_positions
+            local_games = int(self.vecenv.episodes_completed)
+            ply_sum = round(self.vecenv.mean_episode_length * local_games)
+            counts = torch.cat((
+                terminated_count_t, truncated_count_t, win_acc, loss_acc, draw_acc,
+                black_wins, white_wins, win_acc.new_tensor([labelled, discarded, ply_sum]),
+            ))
+            if self.dist_ctx.is_distributed:
+                dist.all_reduce(counts)
+            (terminated_count, truncated_count, win_count, loss_count, draw_count,
+             black_win_count, white_win_count, labelled, discarded, ply_sum) = counts.tolist()
             logger.info(
                 "Epoch %d: %d terminated, %d truncated (bootstrapped)",
                 epoch_i, terminated_count, truncated_count,
@@ -1662,11 +1665,8 @@ class KataGoTrainingLoop:
             _t_update_end = time.monotonic()
             self._phase = "rollout"
 
-            if losses["value_loss"] == 0.0:
-                logger.info(
-                    "Epoch %d: value_loss=0.0 (likely no terminal steps — "
-                    "value head received no gradient this epoch)", epoch_i,
-                )
+            if not labelled:
+                logger.info("Epoch %d: no completed-game W/D/L labels", epoch_i)
 
             # LR scheduler logic — ALL ranks must participate with the SAME
             # monitor value to keep LR state synchronized across ranks.
@@ -1683,14 +1683,7 @@ class KataGoTrainingLoop:
                         "LR scheduler expects 'policy_loss' in losses dict but it was absent. "
                         "Check that ppo.update() returns 'policy_loss'."
                     )
-                # Synchronize monitor value across ranks so all schedulers
-                # step identically and maintain the same LR state.
-                if self.dist_ctx.is_distributed:
-                    monitor_tensor = torch.tensor(
-                        monitor_value, device=self.device,
-                    )
-                    dist.all_reduce(monitor_tensor, op=dist.ReduceOp.AVG)
-                    monitor_value = monitor_tensor.item()
+                # PPO already aggregates policy loss over the global actor batch.
 
                 old_lr = self.ppo.optimizer.param_groups[0]["lr"]
                 self.lr_scheduler.step(monitor_value)
@@ -1698,13 +1691,6 @@ class KataGoTrainingLoop:
                 if new_lr != old_lr and self.dist_ctx.is_main:
                     logger.info("LR reduced: %.6f -> %.6f (monitor=policy_loss, value=%.4f)",
                                 old_lr, new_lr, monitor_value)
-
-            # Materialise GPU counters → CPU once per epoch (all ranks, to release GPU memory)
-            win_count = win_acc.item()
-            loss_count = loss_acc.item()
-            draw_count = draw_acc.item()
-            black_win_count = black_wins.item()
-            white_win_count = white_wins.item()
 
             # Elo tracking (league mode, rank 0 only)
             # The main trainer is NOT a league participant — it creates
@@ -1720,6 +1706,7 @@ class KataGoTrainingLoop:
             if self.dist_ctx.is_main and self.store is not None:
                 self.store.carry_forward_elo(epoch=epoch_i)
 
+            learner_snapshot: OpponentEntry | None = None
             if self.dist_ctx.is_main:
                 # Seat rotation (takes priority — includes its own snapshot)
                 rotating_this_epoch = (
@@ -1727,50 +1714,39 @@ class KataGoTrainingLoop:
                     and (epoch_i + 1) % self.config.league.epochs_per_seat == 0
                 )
                 if rotating_this_epoch:
-                    self._rotate_seat(epoch_i)
+                    learner_snapshot = self._rotate_seat(epoch_i)
 
                 # Periodic pool snapshot (skip if rotation already snapshotted)
                 if (self.tiered_pool is not None and self.config.league is not None
                         and (epoch_i + 1) % self.config.league.snapshot_interval == 0
                         and not rotating_this_epoch):
-                    self.tiered_pool.snapshot_learner(
+                    learner_snapshot = self.tiered_pool.snapshot_learner(
                         self._base_model, self.config.model.architecture,
                         dict(self.config.model.params), epoch=epoch_i + 1,
                     )
 
                 if self.tiered_pool is not None:
-                    self.tiered_pool.on_epoch_end(epoch_i)
+                    self.tiered_pool.on_epoch_end(epoch_i + 1)
 
             if self.dist_ctx.is_main:
                 # Metrics and logging
-                ep_completed = getattr(self.vecenv, "episodes_completed", 0)
-                total_games = win_count + loss_count + draw_count
+                ended = terminated_count + truncated_count
+                learner_games = ended if self._current_opponent is not None else 0
                 metrics: dict[str, object] = {
+                    **losses,
                     "epoch": epoch_i, "step": self.global_step,
-                    "policy_loss": losses["policy_loss"],
-                    "value_loss": losses["value_loss"],
-                    "entropy": losses["entropy"],
-                    "gradient_norm": losses["gradient_norm"],
-                    "episodes_completed": ep_completed,
-                    "avg_episode_length": getattr(self.vecenv, "mean_episode_length", None),
-                    "truncation_rate": getattr(self.vecenv, "truncation_rate", None),
-                    # draw_rate from vecenv counts engine-level draws (stalemate,
-                    # repetition). draw_count from win/loss/draw accumulators counts
-                    # reward==0 terminals. These may diverge if truncations produce
-                    # non-zero rewards. Both are included for cross-validation.
-                    "draw_rate": getattr(self.vecenv, "draw_rate", None),
-                    "win_rate": (
-                        win_count / total_games if total_games > 0 else None
-                    ),
-                    "loss_rate": (
-                        loss_count / total_games if total_games > 0 else None
-                    ),
-                    "black_win_rate": (
-                        black_win_count / total_games if total_games > 0 else None
-                    ),
-                    "white_win_rate": (
-                        white_win_count / total_games if total_games > 0 else None
-                    ),
+                    "value_loss": losses["value_loss"] if "value_accuracy" in losses else None,
+                    "value_label_coverage": labelled / (labelled + discarded) if labelled + discarded else None,
+                    "entropy_coeff": self.ppo.current_entropy_coeff,
+                    "episodes_completed": ended,
+                    "avg_episode_length": ply_sum / ended if ended else None,
+                    "truncation_rate": truncated_count / ended if ended else None,
+                    "draw_rate": draw_count / ended if ended else None,
+                    # Self-play has no separate learner: last-mover wins are not wins by a model.
+                    "win_rate": win_count / learner_games if learner_games else None,
+                    "loss_rate": loss_count / learner_games if learner_games else None,
+                    "black_win_rate": black_win_count / ended if ended else None,
+                    "white_win_rate": white_win_count / ended if ended else None,
                 }
                 try:
                     write_epoch_summary(
@@ -1779,13 +1755,11 @@ class KataGoTrainingLoop:
                 except Exception:
                     logger.exception("Failed to write epoch summary for epoch %d — continuing", epoch_i)
 
-                if hasattr(self.vecenv, "reset_stats"):
-                    self.vecenv.reset_stats()
-
                 logger.info(
-                    "Epoch %d | step %d | policy=%.4f value=%.4f score=%.4f entropy=%.4f",
+                    "Epoch %d | step %d | policy=%.4f WDL=%s score=%.4f entropy=%.4f labels=%d discarded=%d",
                     epoch_i, self.global_step, losses["policy_loss"],
-                    losses["value_loss"], losses["score_loss"], losses["entropy"],
+                    f"{losses['value_loss']:.4f}" if metrics["value_loss"] is not None else "n/a",
+                    losses["score_loss"], losses["entropy"], labelled, discarded,
                 )
 
                 # Per-epoch timing breakdown — diagnose which phase is growing.
@@ -1799,9 +1773,22 @@ class KataGoTrainingLoop:
                     _update_s, _n_opps, self.buffer.size,
                 )
 
+            if hasattr(self.vecenv, "reset_stats"):
+                self.vecenv.reset_stats()
+
             # Sidecar dispatcher: enqueue a tournament round if the queue has room.
             if self._dispatcher is not None:
                 assert self.config.league is not None
+                # Historical comparisons use completed epochs and must not be
+                # dropped when the ordinary tournament queue is saturated.
+                try:
+                    self._dispatcher.enqueue_gauntlet_if_due(
+                        epoch=epoch_i + 1, learner_snapshot=learner_snapshot,
+                        model=self._base_model, architecture=self.config.model.architecture,
+                        model_params=self.config.model.params,
+                    )
+                except Exception:
+                    logger.exception("Historical benchmark dispatch failed for epoch %d", epoch_i + 1)
                 try:
                     from keisei.db.tournament_queue import (
                         get_active_queue_depth,
@@ -1857,7 +1844,6 @@ class KataGoTrainingLoop:
                             grad_scaler=self.ppo.scaler,
                             world_size=self.dist_ctx.world_size,
                             training_state={
-                                "warmup_epochs": self.ppo.warmup_epochs,
                                 "learner_entry_id": self._learner_entry_id,
                             },
                         )
@@ -1876,8 +1862,8 @@ class KataGoTrainingLoop:
                 if self.dist_ctx.is_distributed:
                     dist.barrier()
 
-    def _rotate_seat(self, epoch: int) -> None:
-        """Save current learner weights and reset optimizer for the next seat."""
+    def _rotate_seat(self, epoch: int) -> OpponentEntry:
+        """Publish a new league identity without restarting the learner."""
         # NOTE: The chart-continuity carry-forward in the epoch loop (lines
         # 1112-1122) is a SEPARATE mechanism that writes unchanged Elo to
         # elo_history for entries that didn't play, keeping chart lines
@@ -1905,33 +1891,8 @@ class KataGoTrainingLoop:
         except Exception:
             logger.exception("Failed to write learner_entry_id after seat rotation")
 
-        # Reset optimizer (fresh Adam — old momentum fights new gradient signal)
-        self.ppo.optimizer = torch.optim.Adam(
-            self.ppo.model.parameters(), lr=self.ppo.params.learning_rate,
-        )
-
-        # B1 fix: recreate LR scheduler pointing at the NEW optimizer
-        if self.lr_scheduler is not None and self.config.league is not None:
-            algo_params: dict[str, Any] = dict(self.config.training.algorithm_params)
-            lr_config: dict[str, Any] = algo_params.get("lr_schedule", {})
-            self.lr_scheduler = create_lr_scheduler(
-                self.ppo.optimizer,
-                schedule_type=lr_config.get("type", "plateau"),
-                factor=lr_config.get("factor", 0.5),
-                patience=lr_config.get("patience", 50),
-                min_lr=lr_config.get("min_lr", 1e-5),
-            )
-
-        # B2 fix: extend warmup relative to the rotation point.
-        # Uses the ORIGINAL warmup duration (fixed at init) to avoid
-        # unbounded accumulation across multiple rotations.
-        self.ppo.warmup_epochs = epoch + 1 + self._original_warmup_duration
-
-        logger.info(
-            "Seat rotation at epoch %d: optimizer reset, warmup extended to epoch %d, "
-            "learner_entry=%d",
-            epoch, self.ppo.warmup_epochs, self._learner_entry_id,
-        )
+        logger.info("Seat rotation after epoch %d: learner_entry=%d", epoch + 1, new_entry.id)
+        return new_entry
 
     def _force_heartbeat(self) -> None:
         """Write phase transition to DB immediately (skips timer check)."""

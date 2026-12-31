@@ -23,14 +23,17 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
-from keisei.config import ConcurrencyConfig, DynamicConfig, RoleEloConfig, load_config
+from keisei.config import ConcurrencyConfig, DynamicConfig, GauntletConfig, RoleEloConfig, load_config
 from keisei.db.tournament_queue import (
+    ClaimedGauntlet,
     ClaimedPairing,
+    claim_next_gauntlet,
     claim_next_pairings_batch,
+    finish_gauntlet,
     mark_pairing_done,
     reset_stale_playing,
     write_worker_heartbeat,
@@ -41,6 +44,8 @@ from keisei.training.concurrent_matches import (
     RoundStats,
 )
 from keisei.training.dynamic_trainer import DynamicTrainer
+from keisei.training.historical_gauntlet import HistoricalGauntlet
+from keisei.training.historical_library import HistoricalSlot
 from keisei.training.match_scheduler import is_training_match
 from keisei.training.match_utils import release_models
 from keisei.training.opponent_store import (
@@ -124,7 +129,7 @@ class TournamentWorker:
         n = reset_stale_playing(self.db_path, worker_id=self.worker_id)
         if n > 0:
             logger.info(
-                "Startup sweep: reset %d stale 'playing' pairings for worker %s",
+                "Startup sweep: reset %d interrupted tournament jobs for worker %s",
                 n, self.worker_id,
             )
 
@@ -156,6 +161,10 @@ class TournamentWorker:
         try:
             while not self._stop_event.is_set():
                 self._maybe_heartbeat()
+                benchmark = claim_next_gauntlet(self.db_path, worker_id=self.worker_id)
+                if benchmark is not None:
+                    self._play_gauntlet(vecenv, benchmark)
+                    continue
                 batch = claim_next_pairings_batch(
                     self.db_path,
                     worker_id=self.worker_id,
@@ -172,6 +181,42 @@ class TournamentWorker:
                 "Tournament worker %s stopping (%d pairings completed)",
                 self.worker_id, self._pairings_done,
             )
+
+    def _play_gauntlet(self, vecenv: Any, claim: ClaimedGauntlet) -> None:
+        """Run the dispatched checkpoint and slots, not the current live pool."""
+        status: Literal["pending", "done", "failed"] = "failed"
+        try:
+            if not claim.slots:  # Restart after the final result committed.
+                status = "done"
+                return
+            learner = self.store.get_entry(claim.learner_entry_id)
+            if learner is None or learner.created_epoch != claim.epoch:
+                raise RuntimeError(f"Missing learner checkpoint for gauntlet at epoch {claim.epoch}")
+            # The synchronous gauntlet owns two models outside the round-robin LRU.
+            if self.store.cache_size() + 2 > self.concurrency.max_resident_models:
+                self.store.clear_model_cache()
+            gauntlet = HistoricalGauntlet(
+                self.store, self.role_elo_tracker,
+                GauntletConfig(games_per_matchup=claim.games_per_matchup),
+                stop_event=self._stop_event, device=str(self.device),
+                num_envs=self.concurrency.total_envs, max_ply=self.max_ply,
+            )
+            played = gauntlet.run_gauntlet(
+                claim.epoch, learner, [HistoricalSlot(**row) for row in claim.slots], vecenv=vecenv,
+            )
+            if played == len(claim.slots):
+                status = "done"
+            elif self._stop_event.is_set():
+                status = "pending"
+            else:
+                logger.error(
+                    "Gauntlet at epoch %d recorded only %d/%d slots",
+                    claim.epoch, played, len(claim.slots),
+                )
+        except Exception:
+            logger.exception("Gauntlet failed at epoch %d", claim.epoch)
+        finally:
+            finish_gauntlet(self.db_path, epoch=claim.epoch, worker_id=self.worker_id, status=status)
 
     def _play_batch(
         self, vecenv: Any, batch: list[ClaimedPairing],

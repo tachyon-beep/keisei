@@ -62,6 +62,17 @@ def test_truncation_discards_only_ended_lane_before_auto_reset():
     assert batch.value_categories.tolist() == [0, 2, 0]
 
 
+def test_label_coverage_counts_all_resolved_positions_across_rollouts():
+    tracker = _tracker(2)
+    tracker.record(torch.zeros(2, 1), np.array([0, 0]))
+    assert tracker.pop_completed() is None
+    tracker.record(torch.zeros(2, 1), np.array([1, 1]), mask=torch.tensor([True, False]))
+    _resolve(tracker, [1.0, 0.0], [True, False], [False, True], [1, 1])
+    assert tracker.resolved_positions == (2, 1)
+    tracker.pop_completed()
+    assert tracker.resolved_positions == (0, 0)
+
+
 def test_league_records_only_learner_moves_and_labels_opponent_terminal_win():
     tracker = _tracker(2)
     tracker.record(

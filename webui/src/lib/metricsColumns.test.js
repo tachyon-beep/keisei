@@ -60,6 +60,24 @@ describe('extractColumns', () => {
     expect(cols.epochs).toEqual([1, 2])
   })
 
+  it('keeps missing diagnostics distinct from zero when viewing a resumed run', () => {
+    const cols = extractColumns([{ value_loss: 1 }, {
+      score_loss: 0.05, approx_kl: 0, clip_fraction: 0.25, entropy_coeff: 0.01,
+      value_ece: 0.12, value_accuracy: 0.4, value_label_coverage: 0.8,
+      explained_variance: -0.25, truncation_rate: 0.2,
+    }])
+    expect(cols.valueLoss).toEqual([1, null])
+    expect(cols.scoreLoss).toEqual([null, 0.05])
+    expect(cols.approxKl).toEqual([null, 0])
+    expect(cols.clipFraction).toEqual([null, 0.25])
+    expect(cols.entropyCoeff).toEqual([null, 0.01])
+    expect(cols.valueEce).toEqual([null, 0.12])
+    expect(cols.valueAccuracy).toEqual([null, 0.4])
+    expect(cols.labelCoverage).toEqual([null, 0.8])
+    expect(cols.explainedVariance).toEqual([null, -0.25])
+    expect(cols.truncationRate).toEqual([null, 0.2])
+  })
+
   it('defaults missing step to 0 (uses ||)', () => {
     const cols = extractColumns([{}])
     expect(cols.steps).toEqual([0])

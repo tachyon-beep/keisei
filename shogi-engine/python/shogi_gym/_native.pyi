@@ -13,9 +13,32 @@ class DefaultActionMapper:
     def decode(self, idx: int, is_white: bool) -> dict[str, object]: ...
 
 
+class SpatialActionMapper:
+    action_space_size: int
+    def __init__(self) -> None: ...
+    def encode_board_move(self, from_sq: int, to_sq: int, promote: bool, is_white: bool) -> int: ...
+    def encode_drop_move(self, to_sq: int, piece_type_idx: int, is_white: bool) -> int: ...
+    def decode(self, idx: int, is_white: bool) -> dict[str, object]: ...
+
+
 class DefaultObservationGenerator:
     channels: int
     def __init__(self) -> None: ...
+
+
+class KataGoObservationGenerator:
+    channels: int
+    def __init__(self) -> None: ...
+
+
+class ReplayResult:
+    observations: NDArray[np.float32]
+    policy_targets: NDArray[np.int64]
+    value_targets: NDArray[np.int64]
+    material_balance: NDArray[np.int32]
+
+
+def replay_game(start_position: str, moves: list[str], outcome: str, max_ply: int = 500) -> ReplayResult: ...
 
 
 class StepMetadata:

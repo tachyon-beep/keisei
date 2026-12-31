@@ -26,22 +26,34 @@
   }
 
   $: charts = [
-    { title: 'Policy & Value Loss', xKey: 'steps', xLabel: 'Step', series: (c) => [
-      { label: 'Policy', data: c.policyLoss, color: chartColors.gold || '#c8962e' },
-      { label: 'Value', data: c.valueLoss, color: chartColors.ink || '#7eb8d4', scale: 'y2' },
-      { label: 'P/V Ratio', data: c.pvRatio, color: chartColors.teal || '#4db8a8', scale: 'y2', dash: [4, 4] },
-    ], annotation: 'Stable P/V ratio = healthy co-training; drift = overfitting risk' },
-    { title: 'Win Rate', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
-      { label: '☗ Black', data: c.blackWinRate, color: chartColors.cream || '#e8e0d4' },
-      { label: '☖ White', data: c.whiteWinRate, color: chartColors.ink || '#7eb8d4' },
-      { label: 'Draw', data: c.drawRate, color: chartColors.gold || '#c8962e' },
-    ], annotation: 'Black has first-move advantage in shogi' },
-    { title: 'Avg Episode Length', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
-      { label: 'Episode Length', data: c.avgEpLen, color: chartColors.teal || '#4db8a8' },
-    ], annotation: 'Longer games = more strategic play' },
-    { title: 'Policy Entropy', xKey: 'steps', xLabel: 'Step', series: (c) => [
-      { label: 'Entropy', data: c.entropy, color: chartColors.moss || '#6b9e6b' },
-    ], annotation: 'Falling entropy = agent becoming more decisive' },
+    { title: 'Training losses', xKey: 'steps', xLabel: 'Step', series: (c) => [
+      { label: 'Policy', data: c.policyLoss, color: chartColors.gold },
+      { label: 'Value', data: c.valueLoss, color: chartColors.ink, scale: 'y2' },
+      { label: 'Material', data: c.scoreLoss, color: chartColors.teal, scale: 'y2', dash: [4, 4] },
+    ], annotation: 'Right axis: W/D/L cross-entropy and material MSE. Older runs recorded only their weighted sum as Value.' },
+    { title: 'Game outcomes', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
+      { label: 'Black wins', data: c.blackWinRate, color: chartColors.cream },
+      { label: 'White wins', data: c.whiteWinRate, color: chartColors.ink },
+      { label: 'Draws', data: c.drawRate, color: chartColors.gold },
+      { label: 'Ply limit', data: c.truncationRate, color: chartColors.teal, dash: [4, 4] },
+    ], annotation: 'Fractions of ended games. Reaching the ply limit is not a draw. These are color outcomes, not model strength.' },
+    { title: 'Critic diagnostics', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
+      { label: 'Accuracy', data: c.valueAccuracy, color: chartColors.ink },
+      { label: 'Calibration error', data: c.valueEce, color: chartColors.gold },
+      { label: 'Label coverage', data: c.labelCoverage, color: chartColors.teal },
+      { label: 'Explained variance', data: c.explainedVariance, color: chartColors.cream, scale: 'y2' },
+    ], annotation: 'Training positions only. Coverage excludes ongoing games. Right axis: variance explained in estimated returns.' },
+    { title: 'PPO update', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
+      { label: 'Approx. KL', data: c.approxKl, color: chartColors.ink },
+      { label: 'Clip fraction', data: c.clipFraction, color: chartColors.gold, scale: 'y2' },
+    ], annotation: 'Policy change from rollout. Right axis: fraction of action probability ratios outside the clipping range.' },
+    { title: 'Average game length', xKey: 'epochs', xLabel: 'Epoch', series: (c) => [
+      { label: 'Plies', data: c.avgEpLen, color: chartColors.teal },
+    ], annotation: 'Includes games stopped at the ply limit. Longer games alone do not indicate better play.' },
+    { title: 'Policy entropy', xKey: 'steps', xLabel: 'Step', series: (c) => [
+      { label: 'Entropy', data: c.entropy, color: chartColors.moss },
+      { label: 'Bonus weight', data: c.entropyCoeff, color: chartColors.gold, scale: 'y2' },
+    ], annotation: 'Lower entropy means a more concentrated move distribution. Right axis: scheduled exploration bonus weight.' },
   ]
 
   function handleClick(index) {

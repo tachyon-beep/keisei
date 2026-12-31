@@ -7,6 +7,15 @@ export function extractColumns(rows) {
   const steps = [],
     policyLoss = [],
     valueLoss = [],
+    scoreLoss = [],
+    valueAccuracy = [],
+    valueEce = [],
+    labelCoverage = [],
+    explainedVariance = [],
+    approxKl = [],
+    clipFraction = [],
+    entropyCoeff = [],
+    truncationRate = [],
     winRate = [],
     lossRate = [],
     blackWinRate = [],
@@ -14,15 +23,20 @@ export function extractColumns(rows) {
     drawRate = [],
     avgEpLen = [],
     entropy = [],
-    epochs = [],
-    pvRatio = []
+    epochs = []
   for (const r of rows) {
     steps.push(r.step || 0)
     policyLoss.push(r.policy_loss ?? null)
     valueLoss.push(r.value_loss ?? null)
-    const pl = r.policy_loss ?? null
-    const vl = r.value_loss ?? null
-    pvRatio.push(pl != null && vl != null && vl !== 0 ? Math.abs(pl / vl) : null)
+    scoreLoss.push(r.score_loss ?? null)
+    valueAccuracy.push(r.value_accuracy ?? null)
+    valueEce.push(r.value_ece ?? null)
+    labelCoverage.push(r.value_label_coverage ?? null)
+    explainedVariance.push(r.explained_variance ?? null)
+    approxKl.push(r.approx_kl ?? null)
+    clipFraction.push(r.clip_fraction ?? null)
+    entropyCoeff.push(r.entropy_coeff ?? null)
+    truncationRate.push(r.truncation_rate ?? null)
     winRate.push(r.win_rate ?? null)
     lossRate.push(r.loss_rate ?? null)
     blackWinRate.push(r.black_win_rate ?? null)
@@ -44,6 +58,14 @@ export function extractColumns(rows) {
     avgEpLen,
     entropy,
     epochs,
-    pvRatio,
+    scoreLoss,
+    valueAccuracy,
+    valueEce,
+    labelCoverage,
+    explainedVariance,
+    approxKl,
+    clipFraction,
+    entropyCoeff,
+    truncationRate,
   }
 }

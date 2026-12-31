@@ -68,6 +68,26 @@ def test_completed_game_trains_earlier_losing_position_without_duplicate_actor_l
     assert metrics["value_loss"] > 0
 
 
+def test_unweighted_diagnostics_use_critic_labels_and_actor_returns_separately():
+    model = StateValueModel()
+    with torch.no_grad():
+        model.score.weight.zero_()
+        model.score.bias.fill_(0.5)
+    ppo = KataGoPPOAlgorithm(KataGoPPOParams(epochs_per_batch=1, batch_size=2), model)
+    batch = _batch(torch.eye(3)[:2], [0, 2])
+    metrics = ppo.update(
+        _buffer(ppo), torch.zeros(2), critic_batch=batch,
+        value_adapter=MultiHeadValueAdapter(lambda_score=0.01, lambda_value=3.0),
+    )
+    assert metrics["score_loss"] == pytest.approx(0.25)
+    assert metrics["value_loss"] == pytest.approx(torch.log(torch.tensor(3.)).item())
+    assert metrics["value_accuracy"] == pytest.approx(0.5)
+    assert metrics["value_ece"] == pytest.approx(0.5 - 1 / 3)
+    assert metrics["approx_kl"] == pytest.approx(0.0, abs=1e-7)
+    assert metrics["clip_fraction"] == 0
+    assert metrics["explained_variance"] == pytest.approx(0.0)
+
+
 def test_critic_observations_do_not_enter_policy_or_score_loss():
     torch.manual_seed(42)
     initial_model = StateValueModel()

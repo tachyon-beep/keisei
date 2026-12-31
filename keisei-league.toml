@@ -9,7 +9,7 @@
 #
 # League mode trains the learner against sampled historical opponents.
 # Every snapshot_interval epochs, the current model is snapshotted into the
-# opponent pool. The learner always plays Black (side 0); opponents play White.
+# opponent pool. Learner colors are randomized for each game.
 # Elo ratings track relative strength across the pool.
 #
 # NOTE: League mode is single-GPU only. DDP produces unequal buffer sizes
@@ -74,7 +74,7 @@ tournament_enabled = true
 tournament_mode = "sidecar"
 tournament_device = "cuda:0" # single-GPU: share with learner
 tournament_num_envs = 32     # smaller than learner to reduce contention
-tournament_games_per_match = 3    # best-of-3
+tournament_games_per_match = 4    # two games per color
 tournament_pause_seconds = 1.0
 
 [league.active]

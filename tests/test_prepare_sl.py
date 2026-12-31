@@ -1,11 +1,12 @@
 """Tests for the SL data preparation CLI."""
 
 import json
+import sys
 
 import numpy as np
 import pytest
 
-from keisei.sl.dataset import SCORE_NORMALIZATION, SLDataset
+from keisei.sl.dataset import RECORD_SIZE, SCORE_NORMALIZATION, SLDataset
 from keisei.sl.prepare import prepare_sl_data
 
 
@@ -33,7 +34,7 @@ def test_prepare_creates_shards(sample_sfen_dir, tmp_path):
         output_dir=str(output_dir),
         min_ply=2,
     )
-    dataset = SLDataset(output_dir, allow_placeholder=True)
+    dataset = SLDataset(output_dir)
     # 4 moves in the game -> 4 positions encoded
     assert len(dataset) == 4
 
@@ -51,7 +52,7 @@ def test_prepare_filters_short_games(tmp_path):
         output_dir=str(output_dir),
         min_ply=2,
     )
-    dataset = SLDataset(output_dir, allow_placeholder=True)
+    dataset = SLDataset(output_dir)
     assert len(dataset) == 0
 
 
@@ -72,7 +73,7 @@ def test_prepare_filters_by_min_rating(tmp_path):
         min_ply=1,
         min_rating=1500,
     )
-    dataset = SLDataset(output_dir, allow_placeholder=True)
+    dataset = SLDataset(output_dir)
     assert len(dataset) == 0
 
 
@@ -94,7 +95,7 @@ def test_prepare_skips_corrupted_files(tmp_path):
         output_dir=str(output_dir),
         min_ply=1,
     )
-    dataset = SLDataset(output_dir, allow_placeholder=True)
+    dataset = SLDataset(output_dir)
     # Good file has 2 moves -> 2 positions; bad file skipped
     assert len(dataset) == 2
 
@@ -128,7 +129,7 @@ def test_prepare_handles_mixed_extensions(tmp_path):
         output_dir=str(output_dir),
         min_ply=1,
     )
-    dataset = SLDataset(output_dir, allow_placeholder=True)
+    dataset = SLDataset(output_dir)
     # SFEN: 2 moves -> 2 positions; CSA: 2 moves -> 2 positions
     assert len(dataset) == 4
 
@@ -165,7 +166,7 @@ class TestCSASourceIntegration:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         # CSA game has 2 moves → 2 positions
         assert len(dataset) == 2
 
@@ -186,7 +187,7 @@ class TestCSASourceIntegration:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         # WIN_WHITE: black-to-move positions get value_cat=2 (L)
         assert dataset[0]["value_target"].item() == 2
         # WIN_WHITE: white-to-move positions get value_cat=0 (W)
@@ -194,12 +195,7 @@ class TestCSASourceIntegration:
 
 
 class TestShardSizeBoundary:
-    """HIGH-1: shard_size flush boundary correctness.
-
-    Note: the flush check fires after each *game*, not after each *position*.
-    So to trigger a mid-processing flush, we need multiple games where the
-    cumulative positions cross the shard_size threshold between games.
-    """
+    """The position cap applies within games and across game boundaries."""
 
     def test_multiple_games_trigger_shard_split(self, tmp_path):
         """Two 2-move games with shard_size=2: first game fills buffer → flush → second game → flush."""
@@ -219,7 +215,7 @@ class TestShardSizeBoundary:
         shard_files = sorted(output_dir.glob("shard_*.bin"))
         assert len(shard_files) == 2, f"Expected 2 shards, got {len(shard_files)}"
 
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
     def test_single_game_exceeding_shard_size(self, tmp_path):
@@ -240,7 +236,7 @@ class TestShardSizeBoundary:
         # 4 positions with shard_size=2 → 2 shards of 2 positions each.
         shard_files = sorted(output_dir.glob("shard_*.bin"))
         assert len(shard_files) == 2
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
     def test_remainder_flushed(self, tmp_path):
@@ -259,7 +255,7 @@ class TestShardSizeBoundary:
         )
         shard_files = sorted(output_dir.glob("shard_*.bin"))
         assert len(shard_files) == 1, "Remainder should be flushed even if < shard_size"
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 1
 
 
@@ -283,7 +279,7 @@ class TestDeterministicFileOrdering:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
         # Sorted order: aaa.sfen (win_black) first, then zzz.sfen (win_white)
@@ -331,7 +327,7 @@ class TestStaleShardsRemoved:
             f"Stale shards from prior run remain: {[f.name for f in shard_files]}"
         )
 
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 1
 
 
@@ -348,6 +344,83 @@ class TestNonexistentSourcePath:
         )
         shard_files = list(output_dir.glob("shard_*.bin"))
         assert len(shard_files) == 0
+
+
+def test_invalid_game_never_leaks_a_prefix_into_a_shard(tmp_path, caplog):
+    source = tmp_path / "mixed.sfen"
+    source.write_text(
+        "result:win_black\nstartpos\n2g2f\n\n"
+        "result:draw\nstartpos\n7g7f\n3c3d\n7f7d\n\n"
+        "result:unknown\nstartpos\n7g7f\n\n"
+        "result:win_black\n9/9/9/9/9/9/9/9/9 b - 1\n7g7f\n\n"
+        "result:draw\nstartpos\n7g7f\n3c3d\n\n"
+        "result:win_white\nrating:800\nstartpos\n2g2f\n"
+    )
+    output = tmp_path / "processed"
+    prepare_sl_data([str(source)], str(output), min_ply=1, min_rating=1500, shard_size=2)
+    dataset = SLDataset(output)
+    assert [count for _, count in dataset.shards] == [2, 1]
+    assert [dataset[i]["value_target"].item() for i in range(3)] == [0, 1, 1]
+    # First and second accepted games start afresh and use distinct opening moves.
+    np.testing.assert_array_equal(dataset[0]["observation"].numpy(), dataset[1]["observation"].numpy())
+    assert dataset[0]["policy_target"].item() != dataset[1]["policy_target"].item()
+    meta = json.loads((output / "shard_meta.json").read_text())
+    assert (meta["num_games"], meta["num_positions"], meta["num_filtered"]) == (2, 3, 1)
+    assert (meta["parse_errors"], meta["replay_errors"]) == (1, 2)
+    assert "mixed.sfen record 2" in caplog.text
+    assert "ply 3: illegal move 7f7d" in caplog.text
+
+
+def test_bad_csa_records_do_not_silently_turn_into_other_legal_moves(tmp_path):
+    source = tmp_path / "mixed.csa"
+    records = [
+        "PI,+,+7776HI,%TORYO",  # source is a pawn, not a rook
+        "PI,+,+7776FU,+3334FU,%TORYO",  # wrong player
+        "PI,+,+7776FU,garbage,-3334FU,%TORYO",
+        "PI,+,+7776FU,%TORYO,-3334FU,%TORYO",
+        "PI82KA,+,+7776FU,%TORYO",  # handicap removes the wrong piece
+        "P1-KY-KE-GI-KI-OU-KI-GI-KE-KY,+,+7776FU,%TORYO",
+        "P+59OU00FU,P-51OU,+,+0055TO,%TORYO",  # cannot drop a promoted pawn
+        "PI,+,+7776FU,%CHUDAN",
+        "PI,+,+7776FU,-3334FU,+7775FU,%TORYO",  # moving from a vacated square
+        "PI,+,+7776FU,-3334FU,+7674FU,%TORYO",  # impossible pawn jump
+        "PI,+,+7776FU,T1,-3334FU,T2,%TORYO",
+    ]
+    source.write_text("\n/\n".join(records))
+    output = tmp_path / "processed"
+    prepare_sl_data([str(source)], str(output), min_ply=1, shard_size=1)
+    dataset = SLDataset(output)
+    assert len(dataset) == 2
+    assert [dataset[i]["value_target"].item() for i in range(2)] == [2, 0]
+    meta = json.loads((output / "shard_meta.json").read_text())
+    assert meta["num_games"] == 1
+    assert meta["parse_errors"] + meta["replay_errors"] == len(records) - 1
+
+
+def test_missing_native_module_preserves_the_last_valid_run(sample_sfen_dir, tmp_path, monkeypatch):
+    output = tmp_path / "processed"
+    prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=1)
+    monkeypatch.setitem(sys.modules, "shogi_gym", None)
+    with pytest.raises(RuntimeError, match="shogi_gym.replay_game"):
+        prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=1)
+    assert len(SLDataset(output)) == 4
+
+
+def test_empty_rerun_removes_every_prior_shard(sample_sfen_dir, tmp_path):
+    output = tmp_path / "processed"
+    prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=1, shard_size=1)
+    prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=5)
+    assert len(SLDataset(output)) == 0
+    meta = json.loads((output / "shard_meta.json").read_text())
+    assert (meta["num_games"], meta["num_positions"], meta["num_shards"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("options", [{"shard_size": 0}, {"max_ply": 0}, {"max_ply": 65536}])
+def test_invalid_parameters_do_not_publish_a_run(sample_sfen_dir, tmp_path, options):
+    output = tmp_path / "processed"
+    with pytest.raises(ValueError):
+        prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=1, **options)
+    assert not output.exists()
 
 
 class TestParserRegistryDuplicateExtension:
@@ -392,7 +465,7 @@ class TestValueEncodingCorrectness:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
         for i in range(4):
@@ -412,7 +485,7 @@ class TestValueEncodingCorrectness:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
         for i in range(4):
@@ -432,7 +505,7 @@ class TestValueEncodingCorrectness:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
         for i in range(4):
@@ -440,8 +513,7 @@ class TestValueEncodingCorrectness:
             value_cat = item["value_target"].item()
             assert value_cat == 1, f"Move {i}: expected Draw(1), got {value_cat}"
 
-    def test_score_target_normalization(self, tmp_path):
-        """Score targets should be normalized by SCORE_NORMALIZATION."""
+    def test_balanced_position_is_zero_even_in_a_decisive_game(self, tmp_path):
         games_dir = self._make_game_file(tmp_path, "win_black", num_moves=4)
         output_dir = tmp_path / "processed"
         prepare_sl_data(
@@ -449,34 +521,28 @@ class TestValueEncodingCorrectness:
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
+        dataset = SLDataset(output_dir)
         assert len(dataset) == 4
 
         for i in range(4):
-            item = dataset[i]
-            score = item["score_target"].item()
-            is_black_to_move = i % 2 == 0
-            # raw_score = 1.0 for black-to-move, -1.0 for white-to-move
-            expected_raw = 1.0 if is_black_to_move else -1.0
-            expected_normalized = expected_raw / SCORE_NORMALIZATION
-            np.testing.assert_almost_equal(
-                score, expected_normalized, decimal=5,
-                err_msg=f"Move {i}: score {score} != expected {expected_normalized}"
-            )
+            assert dataset[i]["score_target"].item() == 0.0
 
-    def test_draw_score_target_is_zero(self, tmp_path):
-        """DRAW positions should have score_target = 0.0."""
-        games_dir = self._make_game_file(tmp_path, "draw", num_moves=4)
+    def test_draw_scores_are_post_move_material_seen_by_mover(self, tmp_path):
+        games_dir = tmp_path / "games"
+        games_dir.mkdir()
+        (games_dir / "draw.sfen").write_text("result:draw\nstartpos\n7g7f\n3c3d\n8h2b+\n8c8d\n")
         output_dir = tmp_path / "processed"
         prepare_sl_data(
             game_sources=[str(games_dir)],
             output_dir=str(output_dir),
             min_ply=1,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
-        for i in range(4):
-            score = dataset[i]["score_target"].item()
-            assert score == 0.0, f"Move {i}: draw score should be 0.0, got {score}"
+        dataset = SLDataset(output_dir)
+        # Capturing the bishop swings 8 + 8 points, promoting adds another 2.
+        np.testing.assert_allclose(
+            [dataset[i]["score_target"].item() for i in range(4)],
+            np.array([0, 0, 18, -18]) / SCORE_NORMALIZATION,
+        )
 
 
 class TestShardMetadataGuard:
@@ -492,29 +558,44 @@ class TestShardMetadataGuard:
         meta_path = output_dir / "shard_meta.json"
         assert meta_path.exists()
         meta = json.loads(meta_path.read_text())
-        assert meta["placeholder"] is True
-        assert meta["num_shards"] >= 1
-        assert meta["num_games"] >= 1
+        assert meta["placeholder"] is False
+        assert meta["num_shards"] == 1
+        assert meta["num_games"] == 1
+        assert meta["num_positions"] == len(SLDataset(output_dir)) == 4
+        assert meta["score_normalization"] == SCORE_NORMALIZATION
 
-    def test_placeholder_guard_rejects_without_flag(self, sample_sfen_dir, tmp_path):
-        output_dir = tmp_path / "processed"
-        prepare_sl_data(
-            game_sources=[str(sample_sfen_dir)],
-            output_dir=str(output_dir),
-            min_ply=2,
-        )
+    def test_legacy_placeholder_shards_are_rejected(self, tmp_path):
+        (tmp_path / "shard_meta.json").write_text('{"placeholder": true, "num_shards": 1, "num_games": 1}')
+        (tmp_path / "shard_000.bin").write_bytes(bytes(RECORD_SIZE))
         with pytest.raises(ValueError, match="placeholder"):
-            SLDataset(output_dir)
+            SLDataset(tmp_path)
 
-    def test_placeholder_guard_allows_with_flag(self, sample_sfen_dir, tmp_path):
+    def test_regeneration_replaces_legacy_metadata_and_shards(self, sample_sfen_dir, tmp_path):
         output_dir = tmp_path / "processed"
+        output_dir.mkdir()
+        (output_dir / "shard_meta.json").write_text('{"placeholder": true}')
+        (output_dir / "shard_002.bin").write_bytes(bytes(RECORD_SIZE))
         prepare_sl_data(
             game_sources=[str(sample_sfen_dir)],
             output_dir=str(output_dir),
             min_ply=2,
         )
-        dataset = SLDataset(output_dir, allow_placeholder=True)
-        assert len(dataset) > 0
+        dataset = SLDataset(output_dir)
+        assert len(dataset) == 4
+        assert dataset[0]["observation"].any()
+
+    def test_extra_stale_shard_is_not_silently_loaded(self, sample_sfen_dir, tmp_path):
+        output = tmp_path / "processed"
+        prepare_sl_data([str(sample_sfen_dir)], str(output), min_ply=1)
+        (output / "shard_004.bin").write_bytes(bytes(RECORD_SIZE))
+        with pytest.raises(ValueError, match="num_shards"):
+            SLDataset(output)
+
+    def test_interrupted_publication_is_not_trainable(self, tmp_path):
+        (tmp_path / "shard_meta.json").write_text('{"incomplete": true}')
+        (tmp_path / "shard_000.bin").write_bytes(bytes(RECORD_SIZE))
+        with pytest.raises(ValueError, match="Incomplete shard set"):
+            SLDataset(tmp_path)
 
     def test_no_metadata_file_allows_loading(self, tmp_path):
         """SLDataset loads normally when shard_meta.json is absent."""

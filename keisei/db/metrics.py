@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from keisei.db._connection import _connect
@@ -13,6 +14,14 @@ CREATE TABLE IF NOT EXISTS metrics (
     step               INTEGER NOT NULL,
     policy_loss        REAL,
     value_loss         REAL,
+    score_loss         REAL,
+    value_accuracy     REAL,
+    value_ece          REAL,
+    value_label_coverage REAL,
+    approx_kl          REAL,
+    clip_fraction      REAL,
+    explained_variance REAL,
+    entropy_coeff      REAL,
     entropy            REAL,
     win_rate           REAL,
     loss_rate          REAL,
@@ -30,32 +39,23 @@ CREATE INDEX IF NOT EXISTS idx_metrics_id ON metrics(id);
 """
 
 
+_FIELDS = (
+    "policy_loss", "value_loss", "score_loss", "value_accuracy", "value_ece",
+    "value_label_coverage", "approx_kl", "clip_fraction", "explained_variance",
+    "entropy_coeff", "entropy", "win_rate", "loss_rate", "black_win_rate", "white_win_rate",
+    "draw_rate", "truncation_rate", "avg_episode_length", "gradient_norm", "episodes_completed",
+)
+_INSERT = f"INSERT INTO metrics (epoch, step, {', '.join(_FIELDS)}) VALUES (?, ?, {', '.join('?' for _ in _FIELDS)})"
+
+
+def insert_metrics(conn: sqlite3.Connection, metrics: dict[str, Any]) -> None:
+    conn.execute(_INSERT, (metrics.get("epoch", 0), metrics.get("step", 0), *(metrics.get(k) for k in _FIELDS)))
+
+
 def write_metrics(db_path: str, metrics: dict[str, Any]) -> None:
     conn = _connect(db_path)
     try:
-        conn.execute(
-            """INSERT INTO metrics (epoch, step, policy_loss, value_loss, entropy,
-               win_rate, loss_rate, black_win_rate, white_win_rate, draw_rate,
-               truncation_rate, avg_episode_length,
-               gradient_norm, episodes_completed)
-               VALUES (:epoch, :step, :policy_loss, :value_loss, :entropy,
-               :win_rate, :loss_rate, :black_win_rate, :white_win_rate, :draw_rate,
-               :truncation_rate, :avg_episode_length,
-               :gradient_norm, :episodes_completed)""",
-            {
-                "epoch": metrics.get("epoch", 0), "step": metrics.get("step", 0),
-                "policy_loss": metrics.get("policy_loss"), "value_loss": metrics.get("value_loss"),
-                "entropy": metrics.get("entropy"), "win_rate": metrics.get("win_rate"),
-                "loss_rate": metrics.get("loss_rate"),
-                "black_win_rate": metrics.get("black_win_rate"),
-                "white_win_rate": metrics.get("white_win_rate"),
-                "draw_rate": metrics.get("draw_rate"),
-                "truncation_rate": metrics.get("truncation_rate"),
-                "avg_episode_length": metrics.get("avg_episode_length"),
-                "gradient_norm": metrics.get("gradient_norm"),
-                "episodes_completed": metrics.get("episodes_completed"),
-            },
-        )
+        insert_metrics(conn, metrics)
         conn.commit()
     finally:
         conn.close()

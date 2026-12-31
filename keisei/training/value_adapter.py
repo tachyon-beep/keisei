@@ -121,15 +121,21 @@ class MultiHeadValueAdapter(ValueHeadAdapter):
         if score_pred is None:
             raise ValueError("MultiHeadValueAdapter requires score_pred")
 
-        # Even a zero output gradient can propagate NaN head weights into the
-        # shared trunk. Disabled and unlabelled heads must be disconnected.
-        value_loss = value_output.new_zeros((), dtype=torch.float32)
+        value, score = self.loss_components(value_output, value_cats, score_pred, score_targets)
+        return self.lambda_value * value + self.lambda_score * score
+
+    def loss_components(
+        self, value_output: torch.Tensor, value_cats: torch.Tensor,
+        score_pred: torch.Tensor, score_targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unweighted losses; disconnected heads cannot contaminate the trunk."""
+        value = value_output.new_zeros((), dtype=torch.float32)
         if self.lambda_value:
-            value_loss = self.lambda_value * wdl_cross_entropy_loss(value_output, value_cats)
-        score_loss = score_pred.new_zeros((), dtype=torch.float32)
+            value = wdl_cross_entropy_loss(value_output, value_cats)
+        score = score_pred.new_zeros((), dtype=torch.float32)
         if self.lambda_score:
-            score_loss = self.lambda_score * F.mse_loss(score_pred.float().squeeze(-1), score_targets)
-        return value_loss + score_loss
+            score = F.mse_loss(score_pred.float().squeeze(-1), score_targets)
+        return value, score
 
 
 def get_value_adapter(

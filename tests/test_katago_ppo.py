@@ -1,8 +1,6 @@
 # tests/test_katago_ppo.py
 """Tests for the KataGo multi-head PPO algorithm."""
 
-from unittest.mock import patch
-
 import pytest
 import torch
 
@@ -585,28 +583,15 @@ class TestUpdateWithValueAdapter:
         next_values = torch.zeros(2)
         adapter = MultiHeadValueAdapter()
 
-        with patch.object(
-            adapter, "compute_value_loss", wraps=adapter.compute_value_loss
-        ) as mock_cvl:
-            losses = ppo.update(buf, next_values, value_adapter=adapter)
-
-            # Adapter's compute_value_loss must have been called at least once
-            assert mock_cvl.call_count > 0, (
-                "value_adapter.compute_value_loss was never called"
-            )
+        losses = ppo.update(buf, next_values, value_adapter=adapter)
 
         # All returned metrics should be finite
         for key, val in losses.items():
             assert not torch.tensor(val).isnan(), f"{key} is NaN"
             assert not torch.tensor(val).isinf(), f"{key} is inf"
 
-        # The adapter branch sets score_loss = tensor(0.0) — metric should be 0
-        assert losses["score_loss"] == 0.0, (
-            "score_loss should be 0.0 when adapter handles combined value+score loss"
-        )
-
-        # value_loss should reflect the adapter's combined output (non-zero)
-        assert "value_loss" in losses
+        assert losses["score_loss"] > 0.0
+        assert losses["value_loss"] > 0.0
         assert "policy_loss" in losses
         assert "entropy" in losses
         assert "gradient_norm" in losses
@@ -1001,8 +986,7 @@ class TestKataGoPPOUpdateWithAdapter:
         assert "score_loss" in metrics
         assert "entropy" in metrics
         assert "gradient_norm" in metrics
-        # Adapter path sets score_loss = 0.0 (combined into value_loss)
-        assert metrics["score_loss"] == pytest.approx(0.0)
+        assert metrics["score_loss"] > 0.0
         for key, val in metrics.items():
             assert not torch.tensor(val).isnan(), f"{key} is NaN"
 

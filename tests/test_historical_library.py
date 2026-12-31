@@ -161,8 +161,8 @@ class TestRefresh:
     def test_prefers_retired_over_active(self, library_setup):
         library, store = library_setup
         model = torch.nn.Linear(10, 10)
-        # Create an active entry and a retired entry at the same epoch
-        store.add_entry(model, "resnet", {}, epoch=100, role=Role.DYNAMIC)
+        # Both candidates must be frozen to exercise the retirement tie-break.
+        store.add_entry(model, "resnet", {}, epoch=100, role=Role.FRONTIER_STATIC)
         retired = store.add_entry(model, "resnet", {}, epoch=100, role=Role.RECENT_FIXED)
         store.retire_entry(retired.id, "archive")
 

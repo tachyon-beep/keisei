@@ -39,7 +39,7 @@ class MatchRollout:
     rewards: torch.Tensor  # (steps, num_envs)
     dones: torch.Tensor  # (steps, num_envs)
     legal_masks: torch.Tensor  # (steps, num_envs, action_space)
-    perspective: torch.Tensor  # (steps, num_envs) — 0=player_A, 1=player_B
+    perspective: torch.Tensor  # (steps, num_envs) — 0=entry A, 1=entry B, -1=inactive
     terminated: torch.Tensor | None = None
     log_probs: torch.Tensor | None = None
     checkpoint_versions: tuple[str | None, str | None] = (None, None)
@@ -194,9 +194,10 @@ class DynamicTrainer:
                     if terminated[end, env]:
                         mover = rollout.perspective[end, env]
                         outcome = rollout.rewards[end, env]
-                        same_side = rollout.perspective[start:end + 1, env] == mover
-                        targets[start:end + 1, env] = torch.where(same_side, outcome, -outcome)
-                        valid[start:end + 1, env] = True
+                        owners = rollout.perspective[start:end + 1, env]
+                        targets[start:end + 1, env] = torch.where(owners == mover, outcome, -outcome)
+                        # Fast lanes can be padded until the next wave starts.
+                        valid[start:end + 1, env] = owners >= 0
                     start = end + 1
             # Ignore truncated and unfinished episodes; neither supplies W/D/L.
             mask = (rollout.perspective == side) & valid

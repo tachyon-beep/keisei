@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 # Spatial action encoding constants (from spatial_action_mapper.rs)
 SPATIAL_MOVE_TYPES = 139
@@ -97,14 +98,14 @@ class GameFeatureAccumulator:
     """Tracks features for one game in one env slot.
 
     Per-side stats (captures, drops, promotions, rook/king movement) are
-    tracked separately for each player via ``sides[0]`` (A/black) and
-    ``sides[1]`` (B/white).  Game-global stats (opening actions,
+    tracked separately for each colour via ``sides[0]`` (black) and
+    ``sides[1]`` (white).  Game-global stats (opening actions,
     repetitions) remain shared.
     """
 
-    # Opening (game-global, interleaved A/B actions)
+    # Opening (game-global, interleaved black/white actions)
     actions: list[int] = field(default_factory=list)
-    # Per-side counters (index 0 = A/black, 1 = B/white)
+    # Per-side counters (index 0 = black, 1 = white)
     sides: list[_SideStats] = field(default_factory=lambda: [_SideStats(), _SideStats()])
     # Game-global
     num_repetitions: int = 0
@@ -195,22 +196,23 @@ class GameFeatureTracker:
         epoch: int,
     ) -> None:
         self.num_envs = num_envs
-        self.entry_a_id = entry_a_id  # player A = side 0 (black)
-        self.entry_b_id = entry_b_id  # player B = side 1 (white)
+        self.entry_a_id = entry_a_id
+        self.entry_b_id = entry_b_id
         self.epoch = epoch
         self.accumulators = [GameFeatureAccumulator() for _ in range(num_envs)]
         self.completed_rows: list[GameFeatureRow] = []
 
     def record_step(
         self,
-        actions: np.ndarray,
-        captured_piece: np.ndarray,
-        termination_reason: np.ndarray,
-        ply_count: np.ndarray,
-        pre_step_players: np.ndarray,
-        terminated: np.ndarray,
-        truncated: np.ndarray,
-        rewards: np.ndarray,
+        actions: NDArray[Any],
+        captured_piece: NDArray[Any],
+        termination_reason: NDArray[Any],
+        ply_count: NDArray[Any],
+        pre_step_players: NDArray[Any],
+        terminated: NDArray[np.bool_],
+        truncated: NDArray[np.bool_],
+        rewards: NDArray[Any],
+        black_owners: NDArray[np.int8] | None = None,
     ) -> None:
         """Record one step across all envs.
 
@@ -219,14 +221,19 @@ class GameFeatureTracker:
             captured_piece: From StepMetadata, 255=no capture, shape (num_envs,).
             termination_reason: From StepMetadata, shape (num_envs,).
             ply_count: From StepMetadata, shape (num_envs,).
-            pre_step_players: Who moved this step (0=A/black, 1=B/white).
+            pre_step_players: Colour that moved this step (0=black, 1=white).
             terminated: Whether game ended by terminal condition.
             truncated: Whether game ended by truncation.
             rewards: Per-env rewards (from last-mover's perspective).
+            black_owners: Per-lane Black entry (0=A, 1=B, -1=inactive).
+                Defaults to A for all lanes.
         """
         done = terminated | truncated
 
         for i in range(self.num_envs):
+            black = int(black_owners[i]) if black_owners is not None else 0
+            if black < 0:
+                continue
             acc = self.accumulators[i]
             action = int(actions[i])
             ply = int(ply_count[i])
@@ -281,7 +288,7 @@ class GameFeatureTracker:
 
             # Game ended — emit feature rows for both sides
             if done[i]:
-                self._emit_game(i, ply, tr, mover, float(rewards[i]))
+                self._emit_game(i, ply, tr, mover, float(rewards[i]), black)
 
     def _emit_game(
         self,
@@ -290,6 +297,7 @@ class GameFeatureTracker:
         termination_reason: int,
         last_mover: int,
         reward: float,
+        black_owner: int,
     ) -> None:
         """Produce feature rows for both players of a completed game."""
         acc = self.accumulators[env_idx]
@@ -302,20 +310,17 @@ class GameFeatureTracker:
         else:
             winner = -1  # draw
 
-        # Build opening sequences from accumulated actions
-        # Actions alternate: ply 1 = A's move, ply 2 = B's move, etc.
-        a_actions = acc.actions[0::2]  # A's moves (plies 1, 3, 5, ...)
-        b_actions = acc.actions[1::2]  # B's moves (plies 2, 4, 6, ...)
+        # Opening sequences and counters belong to colours. Only the entry
+        # IDs change when the models swap colours for the next game.
+        entries = (self.entry_a_id, self.entry_b_id)
 
         def _opening_seq(acts: list[int], length: int) -> str | None:
             if len(acts) >= length:
                 return ",".join(str(a) for a in acts[:length])
             return None
 
-        for side_idx, side_name, side_actions in [
-            (0, "black", a_actions),
-            (1, "white", b_actions),
-        ]:
+        for side_idx, side_name in enumerate(("black", "white")):
+            side_actions = acc.actions[side_idx::2]
             if winner == side_idx:
                 result = "win"
             elif winner == -1:
@@ -323,8 +328,9 @@ class GameFeatureTracker:
             else:
                 result = "loss"
 
-            checkpoint_id = self.entry_a_id if side_idx == 0 else self.entry_b_id
-            opponent_id = self.entry_b_id if side_idx == 0 else self.entry_a_id
+            owner = black_owner ^ side_idx
+            checkpoint_id = entries[owner]
+            opponent_id = entries[1 - owner]
             side = acc.sides[side_idx]
 
             row = GameFeatureRow(

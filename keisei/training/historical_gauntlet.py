@@ -17,12 +17,13 @@ from keisei.training.role_elo import RoleEloTracker
 logger = logging.getLogger(__name__)
 
 
-class HistoricalGauntlet:
-    """Periodic benchmark runner: learner vs historical library entries.
+def is_gauntlet_due(config: GauntletConfig, epoch: int) -> bool:
+    """Use the same positive-epoch cadence in the trainer and tournament thread."""
+    return config.enabled and epoch > 0 and epoch % config.interval_epochs == 0
 
-    Runs synchronously on the tournament thread after each round-robin
-    round when is_due(epoch) returns True.
-    """
+
+class HistoricalGauntlet:
+    """Play a benchmark on the tournament thread or the claiming sidecar."""
 
     def __init__(
         self,
@@ -50,15 +51,7 @@ class HistoricalGauntlet:
         self._stop_event = event
 
     def is_due(self, epoch: int) -> bool:
-        """True if epoch aligns with gauntlet interval.
-
-        interval_epochs is guaranteed >= 1 by GauntletConfig.__post_init__.
-        """
-        if not self.config.enabled:
-            return False
-        if epoch < 1:
-            return False
-        return epoch % self.config.interval_epochs == 0
+        return is_gauntlet_due(self.config, epoch)
 
     def run_gauntlet(
         self,
@@ -66,8 +59,8 @@ class HistoricalGauntlet:
         learner_entry: OpponentEntry,
         historical_slots: list[HistoricalSlot],
         vecenv: Any | None = None,
-    ) -> None:
-        """Play learner vs each non-empty historical slot, record results.
+    ) -> int:
+        """Play non-empty historical slots and return the number recorded.
 
         Args:
             epoch: Current training epoch.
@@ -75,12 +68,16 @@ class HistoricalGauntlet:
             historical_slots: List of HistoricalSlot from the library.
             vecenv: Optional pre-created VecEnv (reused from tournament).
         """
-        filled_slots = [s for s in historical_slots if s.entry_id is not None]
+        filled_slots = [
+            s for s in historical_slots if s.entry_id is not None and s.entry_id != learner_entry.id
+        ]
         if not filled_slots:
             logger.warning(
-                "Gauntlet skipped: all historical slots empty at epoch %d", epoch
+                "Gauntlet skipped: all historical slots empty or self at epoch %d", epoch
             )
-            return
+            return 0
+        if self._stop_event.is_set():
+            return 0
 
         logger.info(
             "Gauntlet started: epoch=%d, filled_slots=%d/%d",
@@ -118,7 +115,7 @@ class HistoricalGauntlet:
             logger.exception(
                 "Gauntlet aborted: failed to load learner model (entry %d)", learner_entry.id
             )
-            return
+            return 0
 
         slots_played = 0
         total_games = 0
@@ -165,44 +162,40 @@ class HistoricalGauntlet:
 
                 wins, losses, draws = outcome.a_wins, outcome.b_wins, outcome.draws
                 game_count = wins + losses + draws
-                if game_count == 0:
-                    continue
-
-                # Re-read learner for accurate elo_before (and for the Elo computation,
-                # which reads Elo from the entry object's attributes).
-                current_learner = self.store.get_entry(learner_entry.id)
-                if current_learner is None:
+                if game_count != self.config.games_per_matchup:
                     logger.warning(
-                        "Gauntlet slot %d: learner entry %d vanished mid-gauntlet, skipping",
-                        slot.slot_index, learner_entry.id,
+                        "Gauntlet slot %d: incomplete matchup (%d/%d games), not rated",
+                        slot.slot_index, game_count, self.config.games_per_matchup,
                     )
                     continue
-                elo_before = current_learner.elo_historical
 
-                # Update role Elo via RoleEloTracker (atomic two-entry update)
-                result_score = (wins + 0.5 * draws) / game_count
-                self.role_elo_tracker.update_from_result(
-                    current_learner, hist_entry, result_score, "historical",
-                )
-
-                # Re-read to get elo_after (if entry vanished between update and
-                # re-read, use elo_before as conservative fallback — the DB write
-                # already happened, we just can't read the result)
-                updated_learner = self.store.get_entry(learner_entry.id)
-                elo_after = updated_learner.elo_historical if updated_learner else elo_before
-
-                # Record gauntlet result
-                self.store.record_gauntlet_result(
-                    epoch=epoch,
-                    entry_id=learner_entry.id,
-                    historical_slot=slot.slot_index,
-                    historical_entry_id=slot.entry_id,
-                    wins=wins,
-                    losses=losses,
-                    draws=draws,
-                    elo_before=elo_before,
-                    elo_after=elo_after,
-                )
+                # A committed result is also the sidecar's restart marker. Never
+                # advance Elo without the corresponding history row, or vice versa.
+                with self.store.transaction(immediate=True):
+                    current_learner = self.store.get_entry(learner_entry.id)
+                    if current_learner is None:
+                        logger.warning(
+                            "Gauntlet slot %d: learner entry %d vanished mid-gauntlet, skipping",
+                            slot.slot_index, learner_entry.id,
+                        )
+                        continue
+                    result_score = (wins + 0.5 * draws) / game_count
+                    self.role_elo_tracker.update_from_result(
+                        current_learner, hist_entry, result_score, "historical",
+                    )
+                    updated_learner = self.store.get_entry(learner_entry.id)
+                    assert updated_learner is not None
+                    self.store.record_gauntlet_result(
+                        epoch=epoch,
+                        entry_id=learner_entry.id,
+                        historical_slot=slot.slot_index,
+                        historical_entry_id=slot.entry_id,
+                        wins=wins,
+                        losses=losses,
+                        draws=draws,
+                        elo_before=current_learner.elo_historical,
+                        elo_after=updated_learner.elo_historical,
+                    )
 
                 slots_played += 1
                 total_games += game_count
@@ -219,3 +212,4 @@ class HistoricalGauntlet:
             "Gauntlet complete: epoch=%d, slots_played=%d, total_games=%d",
             epoch, slots_played, total_games,
         )
+        return slots_played

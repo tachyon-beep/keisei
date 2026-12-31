@@ -88,6 +88,20 @@ def test_metrics_round_trip(db: Path) -> None:
     assert "timestamp" in row
 
 
+def test_metrics_migrate_without_fabricating_historical_diagnostics(db: Path) -> None:
+    write_metrics(str(db), {"value_loss": 0.2})
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE metrics DROP COLUMN score_loss")
+        conn.execute("ALTER TABLE metrics DROP COLUMN approx_kl")
+        conn.execute("UPDATE schema_version SET version = 9")
+    init_db(str(db))
+    write_metrics(str(db), {"value_loss": 0.1, "score_loss": 0.05, "approx_kl": 0.0})
+    before, after = read_metrics_since(str(db), since_id=0)
+    assert before["score_loss"] is None and before["approx_kl"] is None
+    assert before["value_loss"] == 0.2
+    assert after["score_loss"] == 0.05 and after["approx_kl"] == 0.0
+
+
 def test_metrics_since_filters(db: Path) -> None:
     for i in range(5):
         write_metrics(str(db), {"epoch": i, "step": i * 10})
