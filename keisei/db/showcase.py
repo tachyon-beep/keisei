@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from keisei.db._connection import _connect
+from keisei.db._connection import _begin_claim, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS showcase_queue (
@@ -205,6 +205,8 @@ def queue_tournament(db_path: str, entry_ids: Sequence[int | str], speed: str) -
 def claim_next_match(db_path: str) -> dict[str, Any] | None:
     conn = _connect(db_path)
     try:
+        if not _begin_claim(conn, "showcase_queue"):
+            return None
         now = _now_iso()
         row = conn.execute(
             """UPDATE showcase_queue SET status = 'running', started_at = ?

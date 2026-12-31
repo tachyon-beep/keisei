@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from keisei.db import SCHEMA_VERSION, _connect, init_db
 from keisei.db.tournament_queue import (
     ClaimedPairing,
     claim_dynamic_update,
+    claim_next_gauntlet,
     claim_next_pairing,
     claim_next_pairings_batch,
     enqueue_pairings,
@@ -269,6 +271,19 @@ class TestPairingQueueOps:
 
 
 # ── Batch claim ──────────────────────────────────────────────────────
+
+
+def test_idle_polls_need_no_writer(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def read_only(path: str) -> sqlite3.Connection:
+        conn = _connect(path)
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    monkeypatch.setattr("keisei.db.tournament_queue._connect", read_only)
+    assert claim_next_gauntlet(db, worker_id="idle") is None
+    assert claim_next_pairings_batch(
+        db, worker_id="idle", limit=4, current_epoch=5, max_staleness_epochs=10,
+    ) == []
 
 
 class TestBatchClaim:

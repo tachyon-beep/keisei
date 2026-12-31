@@ -120,6 +120,25 @@ class TestQueueOperations:
         claimed = claim_next_match(db)
         assert claimed is None
 
+    def test_busy_writer_defers_match_until_next_poll(self, db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        def no_wait(path: str) -> sqlite3.Connection:
+            conn = _connect(path)
+            conn.execute("PRAGMA busy_timeout = 0")
+            return conn
+
+        qid = queue_match(db, "a", "b", "fast")
+        monkeypatch.setattr("keisei.db.showcase._connect", no_wait)
+        writer = _connect(db)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            assert claim_next_match(db) is None
+            assert read_queue(db)[0]["status"] == "pending"
+        finally:
+            writer.close()
+        match = claim_next_match(db)
+        assert match is not None and match["id"] == qid
+        assert claim_next_match(db) is None
+
     def test_claim_next_match_is_atomic(self, db: str) -> None:
         """Second claim returns None — first claim took the only row."""
         queue_match(db, "entry-1", "entry-2", "normal")

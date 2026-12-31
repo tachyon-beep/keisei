@@ -542,6 +542,31 @@ def test_tournament_mode_rejects_invalid():
         LeagueConfig(tournament_mode="external")
 
 
+def test_cpu_sidecar_workers_load_from_toml(tmp_path):
+    path = tmp_path / "league.toml"
+    path.write_text(LEAGUE_TOML.replace("[league]", """[league]
+tournament_enabled = true
+tournament_mode = "sidecar"
+tournament_device = "cpu"
+tournament_workers = 3""") + "\n[league.dynamic]\ntraining_enabled = false\n")
+    assert load_config(path).league.tournament_workers == 3
+
+
+@pytest.mark.parametrize("count", [0, -1, 1.5, True])
+def test_rejects_invalid_worker_counts(count):
+    with pytest.raises(ValueError, match="tournament_workers"):
+        LeagueConfig(tournament_workers=count)
+
+
+@pytest.mark.parametrize("mode,device,train", [
+    ("in_process", "cpu", False), ("sidecar", "cuda:0", False), ("sidecar", "cpu", True),
+])
+def test_prevents_competing_gpu_and_dynamic_workers(mode, device, train):
+    with pytest.raises(ValueError, match="tournament_workers"):
+        LeagueConfig(tournament_mode=mode, tournament_device=device, tournament_workers=2,
+                     dynamic=DynamicConfig(training_enabled=train))
+
+
 def test_dispatcher_max_queue_depth_default():
     lc = LeagueConfig()
     assert lc.dispatcher_max_queue_depth == 400

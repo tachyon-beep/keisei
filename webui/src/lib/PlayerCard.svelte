@@ -184,6 +184,8 @@
 
   .header {
     display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
     justify-content: space-between;
     align-items: center;
   }

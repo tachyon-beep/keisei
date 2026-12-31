@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS league_results (
     recorded_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS idx_league_results_epoch ON league_results(epoch);
+CREATE INDEX IF NOT EXISTS idx_league_results_recorded ON league_results(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_league_entries_elo ON league_entries(elo_rating);
 CREATE INDEX IF NOT EXISTS idx_league_results_entry_a ON league_results(entry_a_id);
 CREATE INDEX IF NOT EXISTS idx_league_results_entry_b ON league_results(entry_b_id);

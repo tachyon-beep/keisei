@@ -47,8 +47,8 @@
     <p>☖ White (Gote) moves second — pieces point ↓</p>
   </div>
 
-  <div class="chess-diff">
-    <h4 class="diff-title">How Shogi differs from Chess</h4>
+  <details class="chess-diff">
+    <summary class="diff-title">How Shogi differs from chess</summary>
     <div class="diff-list">
       <div class="diff-item">
         <span class="diff-icon">♻</span>
@@ -71,15 +71,18 @@
         <div><strong>No draws (almost)</strong> — drops mean material never leaves the game, so stalemates are extremely rare</div>
       </div>
     </div>
-  </div>
+  </details>
 </div>
 
 <style>
   .legend {
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    padding: 12px 16px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    padding: 14px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
   }
 
   .legend-title {
@@ -88,15 +91,15 @@
     color: var(--text-primary);
     text-transform: uppercase;
     letter-spacing: 1px;
-    margin-bottom: 4px;
+    margin-bottom: 10px;
   }
 
   .piece-grid {
-    flex: 1;
     display: grid;
     grid-template-columns: 1fr auto 1fr;
-    gap: 0 12px;
-    align-content: space-evenly;
+    gap: 6px 8px;
+    width: min(100%, 360px);
+    justify-self: center;
   }
 
   .arrow-col {
@@ -139,7 +142,7 @@
   }
 
   .piece-name.prom {
-    color: var(--promoted);
+    color: var(--promoted-bright);
   }
 
   .arrow {
@@ -188,7 +191,6 @@
 
   .chess-diff {
     margin-top: 10px;
-    padding-top: 10px;
     border-top: 1px solid var(--border);
   }
 
@@ -198,7 +200,25 @@
     color: var(--text-primary);
     text-transform: uppercase;
     letter-spacing: 1px;
-    margin-bottom: 8px;
+    cursor: pointer;
+    min-height: 44px;
+    padding: 12px 0;
+  }
+
+  @container (min-width: 670px) {
+    .legend { grid-template-columns: 360px minmax(0,1fr); column-gap: 24px; }
+    .piece-grid { grid-column: 1; grid-row: 2 / 4; }
+    .legend-footer { grid-column: 2; grid-row: 1 / 3; border: 0; margin: 0; padding: 0; }
+    .chess-diff { grid-column: 2; grid-row: 3; }
+  }
+
+  @container (max-width: 338px) {
+    .legend { padding: 10px 8px; }
+    .piece-grid { column-gap: 3px; }
+    .base-col, .prom-col { gap: 3px; }
+    .piece-name { font-size: 12px; min-width: 38px; }
+    .kanji { width: 26px; font-size: 20px; }
+    .arrow { font-size: 20px; }
   }
 
   .diff-list {

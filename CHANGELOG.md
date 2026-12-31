@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **League tournaments** show worker availability, queue depth and round progress separately from batch throughput. Watch match supports unrated three-player tournaments with standings and replays.
+- **League tournaments** can run across multiple CPU workers, with a combined five-minute game rate, worker availability, queue depth and round progress. Watch match supports unrated three-player tournaments with standings and replays.
+- **Training dashboard** keeps the evaluation bar and move log next to the board, with a compact piece guide alongside on wide screens.
 - Reduced GPU memory pressure across repeated PPO updates by reusing the training stream for rollout transfers.
 - `keisei-prepare-sl` now replays CSA and SFEN games with the native engine. Rebuild `shogi-gym` and regenerate old placeholder datasets before training.
 - Historical checkpoint benchmarks in sidecar tournaments and reproducible head-to-head evaluation with checkpoint dimensions, confidence intervals and separate truncation counts.

@@ -34,6 +34,7 @@ from keisei.db.tournament_queue import (
     ClaimedPairing,
     claim_next_gauntlet,
     claim_next_pairings_batch,
+    complete_claim,
     finish_gauntlet,
     mark_pairing_done,
     reset_stale_playing,
@@ -147,6 +148,10 @@ class TournamentWorker:
             self.concurrency.parallel_matches, self.concurrency.total_envs,
         )
         self._startup_sweep()
+        # Bursts of concurrent commits can outlast the 5s dashboard timeout.
+        # Wait for the writer on this thread's rating connection only, before
+        # reading Elo; never retry a potentially committed result.
+        self.store._conn.execute("PRAGMA busy_timeout = 30000")
 
         if self._vecenv_factory is None:
             from shogi_gym import VecEnv
@@ -342,8 +347,13 @@ class TournamentWorker:
                 mark_pairing_done(self.db_path, claim.id, status="failed")
                 continue
             try:
-                self._write_match_result(result, claim.enqueued_epoch)
-                mark_pairing_done(self.db_path, claim.id, status="done")
+                # One durable commit: a crash must never leave a rated game
+                # eligible for replay by the restart sweep.
+                with self.store.transaction(immediate=True):
+                    if not complete_claim(self.store._conn, claim):
+                        logger.warning("Pairing %d is no longer owned; skipping result", claim.id)
+                        continue
+                    self._write_match_result(result, claim.enqueued_epoch)
                 self._pairings_done += 1
             except Exception:
                 logger.exception(

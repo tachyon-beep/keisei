@@ -447,6 +447,7 @@ class LeagueConfig:
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     storage: StorageConfig = StorageConfig()
     tournament_mode: str = "in_process"
+    tournament_workers: int = 1
     dispatcher_max_queue_depth: int = 400
     max_staleness_epochs: int = 50
 
@@ -496,6 +497,13 @@ class LeagueConfig:
                 f"tournament_mode must be 'in_process' or 'sidecar', "
                 f"got {self.tournament_mode!r}"
             )
+        if type(self.tournament_workers) is not int or self.tournament_workers < 1:
+            raise ValueError("tournament_workers must be a positive integer")
+        if self.tournament_workers > 1:
+            if self.tournament_mode != "sidecar" or self.tournament_device != "cpu":
+                raise ValueError("Multiple tournament_workers require CPU sidecar mode")
+            if self.dynamic.training_enabled:
+                raise ValueError("Multiple tournament_workers require league.dynamic.training_enabled = false")
         if self.dispatcher_max_queue_depth < 1:
             raise ValueError(
                 f"dispatcher_max_queue_depth must be >= 1, "

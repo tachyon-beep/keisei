@@ -189,8 +189,6 @@
                 currentPlayer={game.current_player || 'black'}
               />
               <PieceTray color="black" hand={hands.black || {}} />
-              <BoardPosition {board} {hands} currentPlayer={game.current_player || 'black'} />
-              <label class="announce-toggle"><input type="checkbox" bind:checked={announceMoves} /> Announce following moves</label>
             </div>
 
             <div class="eval-area">
@@ -222,6 +220,11 @@
               </div>
 
               <MoveLog moveHistoryJson={moveHistory} />
+            </div>
+
+            <div class="viewer-tools">
+              <BoardPosition {board} {hands} currentPlayer={game.current_player || 'black'} />
+              <label class="announce-toggle"><input type="checkbox" bind:checked={announceMoves} /> Announce following moves</label>
             </div>
 
             <div class="legend-area">
@@ -262,23 +265,60 @@
   .skip-nav { position:absolute; left:-9999px; top:0; z-index:100; padding:12px; background:var(--accent-ink); color:var(--action-text); }
   .skip-nav:focus { left:0; }
   .app { min-height:100dvh; background:var(--bg-primary); }
-  .main-content { display:grid; grid-template-columns:200px minmax(0,1fr); gap:12px; padding:12px; align-items:start; min-width:0; }
+  .main-content {
+    display:grid;
+    grid-template-columns:212px minmax(0,1fr);
+    max-width:1780px;
+    margin-inline:auto;
+    gap:12px;
+    padding:12px;
+    align-items:start;
+    min-width:0;
+  }
   .main-content > * { min-width:0; }
   .player-panel { grid-column:2; display:flex; gap:8px; align-items:start; }
   .vs-separator { padding:14px 0; color:var(--text-muted); font-size:12px; }
   .game-panel { grid-column:2; }
-  .game-view { display:grid; grid-template-columns:minmax(0,1fr) 26px minmax(200px,0.6fr); gap:12px; align-items:start; }
-  .board-area { min-width:0; width: min(100%, calc(100dvh - 300px), 636px); --board-size:100%; }
-  .info-area { min-width:0; display:flex; flex-direction:column; gap:8px; max-height:650px; }
+  .game-view {
+    /* Size the track itself, not just the board inside a flexible track. */
+    --board-limit:clamp(360px, calc(100dvh - 304px), 636px);
+    display:grid;
+    grid-template-columns:minmax(0,var(--board-limit)) 40px minmax(268px,1fr);
+    gap:12px;
+    align-items:start;
+  }
+  .board-area { min-width:0; width:100%; --board-size:100%; }
+  .eval-area { display:flex; align-self:stretch; }
+  .info-area {
+    min-width:0;
+    min-height:0;
+    align-self:stretch;
+    contain:size;
+    display:flex;
+    flex-direction:column;
+    gap:8px;
+  }
+  .viewer-tools { grid-column:1 / 4; display:flex; align-items:start; flex-wrap:wrap; gap:4px 16px; }
+  .viewer-tools :global(.position-text) { flex:1 1 240px; min-width:0; margin-top:0; }
   .game-info { padding:10px; border:1px solid var(--border); border-radius:6px; font-size:13px; }
   .info-row { display:flex; justify-content:space-between; gap:8px; padding:4px 0; }
   .label { color:var(--text-secondary); }
   .result.terminal { color:var(--accent-teal); }
-  .legend-area { grid-column:1/-1; }
+  .legend-area { grid-column:1/-1; min-width:0; container-type:inline-size; }
+  @media(min-width:1440px) and (min-height:651px) {
+    .game-view { grid-template-columns:minmax(0,var(--board-limit)) 40px minmax(272px,1fr) minmax(324px,0.9fr); }
+    .legend-area { grid-column:4; grid-row:1 / 3; }
+  }
   .thumbnail-panel { grid-column:1; grid-row:1/3; }
+  @media(min-width:1024px) and (min-height:651px) {
+    /* The game list scrolls within the viewer, never sizes its two rows. */
+    .thumbnail-panel { align-self:stretch; contain:size; }
+    .desktop-games { display:flex; flex-direction:column; height:100%; }
+    .desktop-games .thumb-grid { min-height:0; align-content:start; }
+  }
   .game-selector { border:1px solid var(--border); border-radius:6px; padding:0 8px; }
   summary { cursor:pointer; min-height:44px; padding:12px 0; font-size:13px; font-weight:600; }
-  .thumb-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; padding:8px 0; max-height:65dvh; overflow:auto; }
+  .thumb-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; padding:4px; max-height:calc(100dvh - 132px); overflow:auto; }
   .metrics-panel { grid-column:1/-1; border-top:1px solid var(--border); padding:0 8px; }
   .announce-toggle { display:flex; gap:8px; align-items:center; min-height:44px; font-size:13px; }
   .no-game { padding:36px 12px; color:var(--text-secondary); }
@@ -291,18 +331,17 @@
     .player-panel,.game-panel,.thumbnail-panel,.metrics-panel { width:100%; }
     .game-panel,.game-view { display:contents; }
     .player-panel { order:1; }
-    .board-area { order:2; }
+    .board-area,.viewer-tools { order:2; width:min(100%,636px); align-self:center; }
     .thumbnail-panel { order:3; }
     .info-area { order:4; }
     .legend-area { order:5; }
     .metrics-panel { order:6; }
     .desktop-games { display:none; }
     .compact-games { display:block; }
-    .board-area { width:min(100%,636px); align-self:center; }
     .eval-area { display:none; }
-    .info-area { width:100%; max-height:none; }
-    .info-area :global(.move-log) { max-height:300px; }
-    .thumb-grid { grid-template-columns:repeat(auto-fill,minmax(80px,1fr)); }
+    .info-area { width:100%; contain:none; }
+    .info-area :global(.move-log) { flex:auto; max-height:300px; }
+    .thumb-grid { grid-template-columns:repeat(auto-fill,minmax(88px,1fr)); max-height:65dvh; }
     .legend-area { width:100%; }
   }
 </style>

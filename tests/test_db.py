@@ -435,6 +435,22 @@ class TestTournamentStats:
         assert stats is not None
         assert stats["sidecar"]["online_workers"] == 0
 
+    def test_worker_rate_counts_actual_recent_games_including_backlogged_rounds(self, db: Path) -> None:
+        from keisei.db.tournament_queue import write_worker_heartbeat
+
+        for i in (1, 2):
+            write_worker_heartbeat(str(db), worker_id=f"worker-{i}", pid=i, device="cpu")
+        with sqlite3.connect(db) as conn:
+            conn.executemany(
+                "INSERT INTO league_results (epoch, entry_a_id, entry_b_id, match_type, num_games, "
+                "wins_a, wins_b, draws, recorded_at) VALUES (?, 1, 2, 'train', ?, ?, 0, 0, "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",
+                [(30, 4, 4, "-1 minute"), (5, 2, 2, "-3 minutes"), (29, 8, 8, "-6 minutes")],
+            )
+        stats = read_tournament_stats(str(db))
+        assert stats is not None
+        assert stats["sidecar"]["games_last_5m"] == 6
+
     def test_write_and_read_round_trip(self, db: Path) -> None:
         """Write a RoundStats-like object, read it back, verify all fields."""
         from keisei.training.concurrent_matches import RoundStats

@@ -268,8 +268,17 @@ from their original game records; they cannot be used for pretraining.
 ```
 
 Use **League** to follow automatic rated rounds, worker availability, queued
-pairings and historical benchmarks. The last batch measures throughput; a
-round can take several batches. Sidecar rounds start with three active players.
+pairings and historical benchmarks. The five-minute rate counts rated games
+completed across all workers, including results from earlier rounds. Sidecar
+rounds start with three active players.
+
+For single-GPU league training, `keisei-league.toml` reserves the GPU for the
+learner. `run.sh` launches six CPU workers with separate logs. Adjust
+`[league].tournament_workers` to fit spare cores and memory: each worker has
+its own model cache. Multiple workers require `tournament_mode = "sidecar"`,
+`tournament_device = "cpu"` and `[league.dynamic].training_enabled = false`.
+Other configs default to one worker. Keep `envs_per_match` at or below the
+number of games per pairing to avoid idle lanes.
 
 Use **Watch match** for live exhibitions or a three-player round robin. Each
 player gets one game as Black and one as White. Exhibitions do not affect

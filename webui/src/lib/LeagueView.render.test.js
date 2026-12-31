@@ -51,6 +51,16 @@ it('reports an active league round separately from the preceding worker batch', 
   strip.querySelector('button').click()
   expect(get(navigation).view).toBe('showcase')
 })
+it('shows the combined rated game rate instead of extrapolating one batch across workers', async () => {
+  connectionState.set('connected')
+  tournamentStats.set({ games_per_min: 12, sidecar: { online_workers: 3, games_last_5m: 138, pending: 20, claimed: 6 } })
+  await settle()
+  expect(document.querySelector('.online').textContent).toContain('3 workers online')
+  const rate = document.querySelector('.completed-round').textContent
+  expect(rate).toContain('All workers · last 5 min')
+  expect(rate).toContain('27.6 games/min')
+  expect(rate).toContain('138 rated games')
+})
 const row = id => document.querySelector(`[data-entry-id="${id}"]`)
 it('focuses detail on explicit opening and restores the initiating entry after sorting', async () => {
   row(1).focus(); row(1).click(); await settle()

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from keisei.db._connection import _connect
+from keisei.db._connection import _begin_claim, _connect
 
 DDL = """
 CREATE TABLE IF NOT EXISTS tournament_pairing_queue (
@@ -209,7 +209,8 @@ def claim_next_pairings_batch(
     stale_cutoff_enqueued = current_epoch - max_staleness_epochs
     conn = _connect(db_path)
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        if not _begin_claim(conn, "tournament_pairing_queue"):
+            return []
         try:
             now = _now_iso()
             # Expire stale pending rows first so they never appear in the
@@ -259,6 +260,15 @@ def claim_next_pairings_batch(
         ]
     finally:
         conn.close()
+
+
+def complete_claim(conn: sqlite3.Connection, claim: ClaimedPairing) -> bool:
+    """Finish an owned pairing in the same transaction as its result and ratings."""
+    return conn.execute(
+        "UPDATE tournament_pairing_queue SET status = 'done', completed_at = ? "
+        "WHERE id = ? AND status = 'playing' AND worker_id = ?",
+        (_now_iso(), claim.id, claim.worker_id),
+    ).rowcount == 1
 
 
 def mark_pairing_done(
@@ -371,6 +381,8 @@ def claim_next_gauntlet(db_path: str, *, worker_id: str) -> ClaimedGauntlet | No
     conn = _connect(db_path)
     try:
         with conn:
+            if not _begin_claim(conn, "tournament_gauntlet_queue"):
+                return None
             row = conn.execute(
                 "UPDATE tournament_gauntlet_queue "
                 "SET status = 'playing', worker_id = ?, claimed_at = ? "

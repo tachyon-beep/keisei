@@ -97,8 +97,16 @@ def read_tournament_stats(db_path: str) -> dict[str, Any] | None:
                 "SELECT COUNT(*) FROM (SELECT round_id FROM tournament_pairing_queue "
                 "GROUP BY round_id HAVING MIN(status = 'done') = 1)"
             ).fetchone()[0]
+            # Count games actually recorded across workers. A latest batch is
+            # neither an aggregate nor representative of idle workers.
+            games_last_5m = conn.execute(
+                """SELECT COALESCE(SUM(num_games), 0) FROM league_results
+                   WHERE recorded_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes')
+                     AND recorded_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"""
+            ).fetchone()[0]
             stats["sidecar"] = {
                 "online_workers": workers["online"],
+                "games_last_5m": games_last_5m,
                 "completed_rounds": completed_rounds,
                 "round": dict(progress) if progress else None,
                 "pending": queue["pending"],

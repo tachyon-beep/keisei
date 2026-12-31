@@ -140,44 +140,30 @@ fi
 # ---- Parse config for DB path and checkpoint dir ----
 
 CONFIG_ABS="$(realpath "$CONFIG")"
-eval "$(uv run python -c "
-import tomllib, os, sys
+# Validate the whole config before touching prior runs or starting any process.
+LAUNCH_CONFIG="$(uv run python - "$CONFIG_ABS" <<'PY'
+import shlex
+import sys
+import tomllib
 from pathlib import Path
+from keisei.config import load_config
 
-config_path = Path('$CONFIG_ABS')
-config_dir = config_path.parent
-
-with open(config_path, 'rb') as f:
+path = Path(sys.argv[1])
+cfg = load_config(path)
+with path.open('rb') as f:
     raw = tomllib.load(f)
-
-d = raw.get('display', {})
-db_path = str((config_dir / d.get('db_path', 'keisei.db')).resolve())
-
-t = raw.get('training', {})
-ckpt_dir = str((config_dir / t.get('checkpoint_dir', 'checkpoints/')).resolve())
-r = raw.get('run', {})
-default_epochs = r.get('default_epochs', 1000)
-
-# DDP: configs with [distributed] use torchrun, others use plain python
-use_ddp = 'distributed' in raw
-
-# Tournament sidecar settings
-league = raw.get('league', {})
-tournament_mode = league.get('tournament_mode', 'in_process')
-tournament_enabled = str(league.get('tournament_enabled', False)).lower()
-tournament_device = league.get('tournament_device', 'cuda:1')
-# Match the trainer's OpponentStore directory, not its checkpoint parent.
-league_dir = str(Path(ckpt_dir) / 'league')
-
-print(f'DB_PATH={db_path!r}')
-print(f'CKPT_DIR={ckpt_dir!r}')
-print(f'DEFAULT_EPOCHS={default_epochs}')
-print(f'USE_DDP={str(use_ddp).lower()}')
-print(f'TOURNAMENT_MODE={tournament_mode!r}')
-print(f'TOURNAMENT_ENABLED={tournament_enabled!r}')
-print(f'TOURNAMENT_DEVICE={tournament_device!r}')
-print(f'LEAGUE_DIR={league_dir!r}')
-")"
+league = cfg.league
+sidecar = league and league.tournament_enabled and league.tournament_mode == 'sidecar'
+print('DB_PATH=' + shlex.quote(cfg.display.db_path))
+print('CKPT_DIR=' + shlex.quote(cfg.training.checkpoint_dir))
+print('DEFAULT_EPOCHS=' + str(int(raw.get('run', {}).get('default_epochs', 1000))))
+print('USE_DDP=' + str('distributed' in raw).lower())
+print('TOURNAMENT_WORKERS=' + str(league.tournament_workers if sidecar else 0))
+print('TOURNAMENT_DEVICE=' + shlex.quote((league.tournament_device if league else None) or 'cuda:1'))
+PY
+)"
+eval "$LAUNCH_CONFIG"
+LEAGUE_DIR="$CKPT_DIR/league"
 
 EPOCHS="${EPOCHS:-$DEFAULT_EPOCHS}"
 
@@ -291,17 +277,47 @@ SHOWCASE_CMD=(uv run python -m keisei.showcase.runner --db-path "$DB_PATH")
 
 # ---- Build tournament worker sidecar command ----
 
-TOURNAMENT_CMD=(uv run python -m keisei.training.tournament_runner
-                --config "$CONFIG_ABS"
-                --db-path "$DB_PATH"
-                --league-dir "$LEAGUE_DIR"
-                --worker-id worker-0
-                --device "$TOURNAMENT_DEVICE")
-
-LAUNCH_TOURNAMENT=false
-if [[ "$TOURNAMENT_ENABLED" == "true" && "$TOURNAMENT_MODE" == "sidecar" && "$NO_TOURNAMENT" != true ]]; then
-    LAUNCH_TOURNAMENT=true
+if [[ "$NO_TOURNAMENT" == true ]]; then
+    TOURNAMENT_WORKERS=0
 fi
+TOURNAMENT_PIDS=()
+start_tournament_worker() {
+    local index=$1
+    local log="$TOURNAMENT_LOG"
+    local -a cmd=()
+    if (( TOURNAMENT_WORKERS > 1 )); then
+        log="${TOURNAMENT_LOG%.log}_worker-$index.log"
+        # Each CPU process owns its own model cache and parallel game lanes.
+        # Avoid starting a machine-wide thread pool in every worker.
+        cmd=(env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=1)
+    fi
+    cmd+=(uv run python -m keisei.training.tournament_runner
+          --config "$CONFIG_ABS" --db-path "$DB_PATH" --league-dir "$LEAGUE_DIR"
+          --worker-id "worker-$index" --device "$TOURNAMENT_DEVICE")
+    if [[ "$BACKGROUND" == true ]]; then
+        cmd=(nohup "${cmd[@]}")
+    fi
+    "${cmd[@]}" >> "$log" 2>&1 &
+    TOURNAMENT_PIDS[index]=$!
+    if [[ "$BACKGROUND" == true ]]; then
+        echo "${TOURNAMENT_PIDS[index]}" >> "$PIDFILE"
+    fi
+    echo "  Tournament worker-$index: PID ${TOURNAMENT_PIDS[index]} ($TOURNAMENT_DEVICE, log: $log)"
+}
+
+start_tournament_workers() {
+    local index
+    for ((index=0; index<TOURNAMENT_WORKERS; index++)); do
+        start_tournament_worker "$index"
+    done
+}
+
+stop_tournament_workers() {
+    local pid
+    for pid in "${TOURNAMENT_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+}
 
 # ---- Build training command ----
 
@@ -345,13 +361,7 @@ if [[ "$BACKGROUND" == true ]]; then
         echo "  Showcase PID: $SHOWCASE_PID (log: $SHOWCASE_LOG)"
     fi
 
-    if [[ "$LAUNCH_TOURNAMENT" == true ]]; then
-        echo "Starting tournament worker sidecar ..."
-        nohup "${TOURNAMENT_CMD[@]}" > "$TOURNAMENT_LOG" 2>&1 &
-        TOURNAMENT_PID=$!
-        echo "$TOURNAMENT_PID" >> "$PIDFILE"
-        echo "  Tournament PID: $TOURNAMENT_PID (log: $TOURNAMENT_LOG)"
-    fi
+    start_tournament_workers
 
     echo ""
     echo "All processes running in background."
@@ -369,7 +379,7 @@ cleanup() {
     [[ -n "${TRAIN_PID:-}" ]] && kill "$TRAIN_PID" 2>/dev/null && echo "  Trainer stopped (PID $TRAIN_PID)"
     [[ -n "${SERVER_PID:-}" ]] && kill "$SERVER_PID" 2>/dev/null && echo "  Server stopped (PID $SERVER_PID)"
     [[ -n "${SHOWCASE_PID:-}" ]] && kill "$SHOWCASE_PID" 2>/dev/null && echo "  Showcase stopped (PID $SHOWCASE_PID)"
-    [[ -n "${TOURNAMENT_PID:-}" ]] && kill "$TOURNAMENT_PID" 2>/dev/null && echo "  Tournament stopped (PID $TOURNAMENT_PID)"
+    stop_tournament_workers
     exit 0
 }
 trap cleanup SIGINT SIGTERM
@@ -410,15 +420,7 @@ if [[ "$NO_SHOWCASE" != true ]]; then
     echo "  PID:    $SHOWCASE_PID"
 fi
 
-# Start tournament worker sidecar
-TOURNAMENT_PID=""
-if [[ "$LAUNCH_TOURNAMENT" == true ]]; then
-    echo "Starting tournament worker sidecar"
-    echo "  Log:    $TOURNAMENT_LOG"
-    "${TOURNAMENT_CMD[@]}" > "$TOURNAMENT_LOG" 2>&1 &
-    TOURNAMENT_PID=$!
-    echo "  PID:    $TOURNAMENT_PID"
-fi
+start_tournament_workers
 
 echo ""
 echo "=========================================="
@@ -430,16 +432,13 @@ echo "  Server:     PID $SERVER_PID"
 if [[ -n "$SHOWCASE_PID" ]]; then
 echo "  Showcase:   PID $SHOWCASE_PID"
 fi
-if [[ -n "$TOURNAMENT_PID" ]]; then
-echo "  Tournament: PID $TOURNAMENT_PID ($TOURNAMENT_DEVICE)"
+if (( TOURNAMENT_WORKERS > 0 )); then
+echo "  Tournament: $TOURNAMENT_WORKERS workers ($TOURNAMENT_DEVICE)"
 fi
 echo "  Train log:  $TRAIN_LOG"
 echo "  Server log: $SERVER_LOG"
 if [[ -n "$SHOWCASE_PID" ]]; then
 echo "  Showcase:   $SHOWCASE_LOG"
-fi
-if [[ -n "$TOURNAMENT_PID" ]]; then
-echo "  Tournament: $TOURNAMENT_LOG"
 fi
 if [[ -n "$SEED_CHECKPOINT" ]]; then
 echo "  Seeded:     $SEED_CHECKPOINT"
@@ -453,15 +452,16 @@ echo ""
 
 while true; do
     if ! kill -0 "$TRAIN_PID" 2>/dev/null; then
-        TRAIN_EXIT=$(wait "$TRAIN_PID" 2>/dev/null; echo $?)
+        TRAIN_EXIT=0
+        wait "$TRAIN_PID" 2>/dev/null || TRAIN_EXIT=$?
         echo ""
         echo "Trainer exited (code $TRAIN_EXIT)"
         tail -5 "$TRAIN_LOG"
         echo ""
         echo "Stopping server and sidecar..."
-        kill "$SERVER_PID" 2>/dev/null
-        [[ -n "${SHOWCASE_PID:-}" ]] && kill "$SHOWCASE_PID" 2>/dev/null
-        [[ -n "${TOURNAMENT_PID:-}" ]] && kill "$TOURNAMENT_PID" 2>/dev/null
+        stop_tournament_workers
+        kill "$SERVER_PID" 2>/dev/null || true
+        if [[ -n "$SHOWCASE_PID" ]]; then kill "$SHOWCASE_PID" 2>/dev/null || true; fi
         exit "$TRAIN_EXIT"
     fi
 
@@ -479,12 +479,12 @@ while true; do
         echo "  Showcase restarted (PID $SHOWCASE_PID)"
     fi
 
-    if [[ -n "$TOURNAMENT_PID" ]] && ! kill -0 "$TOURNAMENT_PID" 2>/dev/null; then
-        echo "Tournament worker died, restarting..."
-        "${TOURNAMENT_CMD[@]}" >> "$TOURNAMENT_LOG" 2>&1 &
-        TOURNAMENT_PID=$!
-        echo "  Tournament restarted (PID $TOURNAMENT_PID)"
-    fi
+    for index in "${!TOURNAMENT_PIDS[@]}"; do
+        if ! kill -0 "${TOURNAMENT_PIDS[index]}" 2>/dev/null; then
+            echo "Tournament worker-$index died, restarting..."
+            start_tournament_worker "$index"
+        fi
+    done
 
     sleep 30
 done

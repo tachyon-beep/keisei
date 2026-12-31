@@ -182,6 +182,45 @@ class TestBatchedLoop:
         status = get_round_status(db, round_id=1)
         assert status.get("done", 0) == 3
 
+    def test_replayed_claim_does_not_rate_games_twice(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        worker = _make_worker(db, league_dir, concurrency)
+        claim = claim_next_pairing(db, worker_id=worker.worker_id)
+        assert claim is not None
+        try:
+            worker._play_batch(None, [claim])
+            worker._play_batch(None, [claim])
+            assert get_round_status(db, 1) == {"done": 1}
+            assert worker.store.get_entry(a).games_played == 3
+            assert worker.store.get_entry(b).games_played == 3
+        finally:
+            worker.store.close()
+
+    def test_failed_queue_commit_cannot_leave_a_rated_game(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
+    ) -> None:
+        a, b = _seed_entries(db, 2)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(a, b, 3)])
+        worker = _make_worker(db, league_dir, concurrency)
+        claim = claim_next_pairing(db, worker_id=worker.worker_id)
+        assert claim is not None
+        conn = _connect(db)
+        try:
+            conn.execute(
+                "CREATE TRIGGER fail_completion BEFORE UPDATE OF status ON tournament_pairing_queue "
+                "WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+            )
+            worker._play_batch(None, [claim])
+            assert get_round_status(db, 1) == {"failed": 1}
+            assert conn.execute("SELECT COUNT(*) FROM league_results").fetchone()[0] == 0
+            assert conn.execute("SELECT SUM(games_played) FROM league_entries").fetchone()[0] == 0
+        finally:
+            conn.close()
+            worker.store.close()
+
     def test_batch_size_capped_at_parallel_matches_times_two(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
     ) -> None:

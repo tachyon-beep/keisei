@@ -111,7 +111,13 @@
         <span class="stat-value">{stats.eloMin ?? '—'} – {stats.eloMax ?? '—'}</span>
         <span class="stat-label">Composite Elo · {stats.eloSpread ?? '—'} spread</span>
       </div>
-      {#if tStats?.games_per_min != null}
+      {#if worker?.games_last_5m != null}
+        <div class="stat-card completed-round">
+          <span class="stat-label">All workers · last 5 min</span>
+          <span class="stat-value">{(worker.games_last_5m / 5).toFixed(1)} <span class="round-unit">games/min</span></span>
+          <span class="stat-label">{worker.games_last_5m} rated games</span>
+        </div>
+      {:else if tStats?.games_per_min != null}
         <div class="stat-card completed-round">
           <span class="stat-label">{worker ? 'Last worker batch' : 'Last completed round'}</span>
           <span class="stat-value">{Math.round(tStats.games_per_min)} <span class="round-unit">games/min</span></span>
