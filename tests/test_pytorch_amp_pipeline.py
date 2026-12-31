@@ -64,6 +64,30 @@ def _filled_buffer(num_envs=4, steps=3, action_space=11259):
 
 
 class TestPPOWithAMP:
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_repeated_cuda_updates_reuse_rollout_memory(self):
+        """A fixed workload must not reserve another rollout's storage each epoch."""
+        if torch.cuda.memory.get_allocator_backend() != "native":
+            pytest.skip("Measures the native CUDA caching allocator")
+        ppo = KataGoPPOAlgorithm(
+            KataGoPPOParams(epochs_per_batch=1, batch_size=256, use_amp=True), _small_model().cuda(),
+        )
+        bootstrap = torch.zeros(4, device="cuda")
+
+        def update():
+            metrics = ppo.update(_filled_buffer(steps=64), bootstrap)
+            assert np.isfinite(metrics["value_loss"])
+
+        # Warm up allocator pools, convolution workspaces and Adam moments.
+        for _ in range(3):
+            update()
+        baseline = torch.cuda.memory_reserved()
+        for _ in range(10):
+            update()
+        # Each 256-position observation + mask pair occupies ~7 MiB. Allow
+        # transient pool growth, but not ten more disjoint rollout buffers.
+        assert torch.cuda.memory_reserved() - baseline < 64 * 1024**2
+
     def test_update_with_amp_produces_finite_metrics(self):
         """PPO update with use_amp=True should complete with finite metrics on CPU."""
         model = _small_model()
