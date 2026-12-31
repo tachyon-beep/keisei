@@ -8,7 +8,7 @@ beforeEach(() => {
 })
 
 describe('aboutLevel store', () => {
-  it('defaults to level 1 (The Big Idea) when nothing stored', async () => {
+  it('starts with the introduction when nothing is stored', async () => {
     const { aboutLevel } = await import('./aboutLevel.js')
     expect(get(aboutLevel)).toBe(1)
   })
@@ -49,15 +49,18 @@ describe('aboutLevel store', () => {
     expect(localStorage.getItem('aboutLevel')).toBe('3')
   })
 
-  it('exposes ABOUT_LEVELS metadata in order', async () => {
-    const { ABOUT_LEVELS } = await import('./aboutLevel.js')
-    expect(ABOUT_LEVELS.map((l) => l.id)).toEqual([1, 2, 3, 4, 5])
-    expect(ABOUT_LEVELS.map((l) => l.label)).toEqual([
-      'The Big Idea',
-      'Learning Loop',
-      'Inside the Demo',
-      'Algorithmic',
-      'Research View',
-    ])
+  it('allows reading and changing chapters when storage is blocked', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem() { throw new Error('Storage disabled') },
+      setItem() { throw new Error('Storage disabled') },
+    })
+    try {
+      const { aboutLevel } = await import('./aboutLevel.js')
+      expect(get(aboutLevel)).toBe(1)
+      aboutLevel.set(4)
+      expect(get(aboutLevel)).toBe(4)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

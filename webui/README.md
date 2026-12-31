@@ -48,6 +48,13 @@ FastAPI static server:
 - `/?view=showcase&match=123` follows that match's tail.
 - `/?view=showcase` follows the latest match.
 - `/?view=about#about-big-idea`
+- `/?view=about#about-architecture` opens the interactive network diagram.
+- `/?view=about#about-ppo` opens research notes and the latest training diagnostics.
+
+About remembers the last chapter on this browser. Its summary uses the
+reported run and league totals; reference settings are examples, not live
+measurements. Select a stage in the model diagram to inspect its inputs or
+outputs.
 
 `ply` is an actual persisted ply, not an array index. Invalid/missing matches
 show recovery actions; out-of-range numeric positions show a clamp explanation.

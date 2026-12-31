@@ -20,10 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   position, use scoped replay shortcuts, and opt into move announcements.
 - **League investigation** — filter head-to-head records by player and load
   complete older evaluation epochs beyond the live history window.
-- **WebUI "About" tab** — progressive-disclosure explainer of the system at five
-  levels (Big Idea → Learning Loop → Inside the Demo → Algorithmic →
-  Research View) with sticky level selector, right-rail TOC, SVG architecture
-  diagrams, and print stylesheet. Selected level persists in localStorage.
+- **About** introduces the current learner with a live run summary, a pawn-drop
+  example, an interactive model diagram, and guides to practice, league ratings
+  and research diagnostics. Chapters can be shared and remember your place.
 - **Background lofi audio toggle** in the tab bar — opt-in, persisted, served
   via a new `/audio` static mount on the FastAPI server (mounted from the repo
   root so the ~700 MB asset stays out of the bundled `static/` dir; uses HTTP
