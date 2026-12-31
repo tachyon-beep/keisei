@@ -4,7 +4,12 @@ import { tick } from 'svelte'
 import { get } from 'svelte/store'
 import ShowcaseView from './ShowcaseView.svelte'
 import { navigation } from '../stores/navigation.js'
-import { showcaseGame, showcaseMoves, showcaseQueue, sidecarAlive, showcaseHeatmapEnabled } from '../stores/showcase.js'
+import { leagueEntries } from '../stores/league.js'
+import {
+  showcaseGame, showcaseMoves, showcaseQueue, sidecarAlive, showcaseHeatmapEnabled,
+  showcaseReconnecting, showcaseSpeed, showcaseTournament,
+} from '../stores/showcase.js'
+import { sendShowcaseCommand, showcaseCommandPending, showcaseCommandFeedback } from './ws.js'
 
 vi.hoisted(() => { globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
 vi.mock('./ws.js', async () => {
@@ -32,6 +37,12 @@ const key = (target, value, options = {}) => {
 }
 
 beforeEach(async () => {
+  sendShowcaseCommand.mockClear()
+  showcaseCommandPending.set(null)
+  showcaseCommandFeedback.set(null)
+  showcaseReconnecting.set(false)
+  showcaseTournament.set(null)
+  leagueEntries.set([])
   history.replaceState(null, '', '/?view=showcase')
   window.dispatchEvent(new PopStateEvent('popstate'))
   showcaseGame.set(match()); showcaseMoves.set([move(1), move(2), move(3)])
@@ -156,7 +167,6 @@ it('disables playback-speed commands while viewing an archived match', async () 
   expect(speeds).toHaveLength(3)
   expect([...speeds].every(node => node.disabled)).toBe(true)
   speeds[2].click(); await settle()
-  const { sendShowcaseCommand } = await import('./ws.js')
   expect(sendShowcaseCommand).not.toHaveBeenCalled()
 })
 
@@ -195,4 +205,148 @@ it('resumes the latest feed after the match changes while paused', async () => {
   expect(get(navigation)).toMatchObject({ matchId: null, ply: null })
   expect(stateLabel()).toBe('Live')
   expect(document.querySelector('input[type="range"]').value).toBe('0')
+})
+
+const roster = ['Jun', 'Kei', 'Sora', 'Rei'].map((display_name, i) => ({
+  id: i + 1, display_name, elo_rating: 1400 - i, status: 'active',
+}))
+const tournament = (...statuses) => ({
+  id: 7,
+  games: statuses.map((status, i) => {
+    const black = roster[i], white = roster[(i + 1) % 3]
+    return {
+      queue_id: 41 + i, status, game_id: ['pending', 'cancelled', 'failed'].includes(status) ? null : 8 + i,
+      entry_id_1: String(black.id), entry_id_2: String(white.id), name_black: black.display_name, name_white: white.display_name,
+    }
+  }),
+})
+const tournamentPanel = () => document.querySelector('#showcase-tournament')
+const tournamentToggle = () => [...document.querySelectorAll('button')].find(node => node.textContent.startsWith('Tournament'))
+const pick = (field, value) => {
+  field.value = value
+  field.dispatchEvent(new Event('change', { bubbles: true }))
+}
+const standings = () => [...tournamentPanel().querySelectorAll('.standings tbody tr')].map(row =>
+  [...row.cells].map(cell => cell.textContent.trim()))
+
+it('keeps tournament setup separate from a normal match and requires three free pending slots', async () => {
+  leagueEntries.set(roster)
+  showcaseGame.set(null)
+  await settle()
+  expect(document.querySelector('[aria-label="Match setup"]')).not.toBeNull()
+  expect(tournamentPanel()).toBeNull()
+  tournamentToggle().click(); await settle()
+  expect(document.querySelector('[aria-label="Match setup"]')).toBeNull()
+  expect(tournamentPanel().textContent).toContain('Unrated')
+  const [a, b, c, speed] = tournamentPanel().querySelectorAll('select')
+  const submit = button('Queue tournament')
+  expect(submit.disabled).toBe(true)
+  pick(a, '3'); pick(b, '1'); pick(c, '1'); await settle()
+  expect(submit.disabled).toBe(true)
+  expect(tournamentPanel().textContent).toContain('must be different')
+  pick(c, '2'); pick(speed, 'fast')
+  const busy = [{ id: 41, status: 'running' }, ...[42, 43, 44].map(id => ({ id, status: 'pending' }))]
+  showcaseQueue.set(busy); await settle()
+  expect(submit.disabled).toBe(true)
+  expect(tournamentPanel().textContent).toContain('3 open queue slots')
+  showcaseQueue.set(busy.slice(0, 3)); await settle()
+  expect(submit.disabled).toBe(false)
+  submit.click(); await settle()
+  expect(sendShowcaseCommand).toHaveBeenCalledWith({ type: 'request_showcase_tournament', entry_ids: ['3', '1', '2'], speed: 'fast' })
+  expect(get(showcaseSpeed)).toBe('fast')
+  showcaseCommandPending.set({ type: 'request_showcase_tournament', request_id: '42' })
+  await settle()
+  expect(submit.disabled).toBe(true)
+  showcaseCommandPending.set(null)
+  showcaseCommandFeedback.set({ kind: 'error', message: 'Tournament already active' }); await settle()
+  expect(document.querySelector('[role="alert"]').textContent).toContain('Tournament already active')
+  expect([a.value, b.value, c.value]).toEqual(['3', '1', '2'])
+  button('+ New match').click(); await settle()
+  expect(tournamentPanel()).toBeNull()
+  expect(document.querySelector('[aria-label="Match setup"]')).not.toBeNull()
+})
+
+it('keeps picks through rank changes, blocks them during reconnect, and discards retired or reused IDs', async () => {
+  leagueEntries.set(roster)
+  tournamentToggle().click(); await settle()
+  const [a, b, c] = tournamentPanel().querySelectorAll('select')
+  pick(a, '1'); pick(b, '2'); pick(c, '3'); await settle()
+  const submit = button('Queue tournament')
+  leagueEntries.set(roster.map(player => ({ ...player, elo_rating: player.id * 100 }))); await settle()
+  expect([a.value, b.value, c.value]).toEqual(['1', '2', '3'])
+  expect(submit.disabled).toBe(false)
+  showcaseReconnecting.set(true); await settle()
+  expect(submit.disabled).toBe(true)
+  leagueEntries.set([{ ...roster[0], display_name: 'New player' }, ...roster.slice(1)])
+  showcaseReconnecting.set(false); await settle()
+  expect(a.value).toBe('')
+  expect(submit.disabled).toBe(true)
+  expect(tournamentPanel().textContent).toContain('no longer available')
+  pick(a, '4'); await settle()
+  expect(submit.disabled).toBe(false)
+  leagueEntries.set(roster.slice(0, 3)); await settle()
+  expect(a.value).toBe('')
+  expect(submit.disabled).toBe(true)
+  leagueEntries.set(roster.slice(0, 2)); await settle()
+  expect(tournamentPanel().textContent).toContain('At least 3 active')
+})
+
+it('links to actual game IDs for live fixtures and replays, not their queue IDs', async () => {
+  showcaseTournament.set(tournament('black_win', 'running', 'pending')); await settle()
+  tournamentToggle().click(); await settle()
+  const live = tournamentPanel().querySelector('a[aria-label="Watch live: Kei vs Sora"]')
+  expect(new URL(live.href).searchParams.get('match')).toBe('9')
+  live.click(); await settle()
+  expect(get(navigation)).toMatchObject({ matchId: 9, ply: null })
+  expect(stateLabel()).toBe('Live')
+  expect(fetch).not.toHaveBeenCalled()
+  showcaseTournament.set(tournament('black_win', 'draw', 'black_win')); await settle()
+  tournamentToggle().click(); await settle()
+  expect(standings()).toEqual([
+    ['Sora', '1', '1', '0', '1.5'],
+    ['Jun', '1', '0', '1', '1'],
+    ['Kei', '0', '1', '1', '0.5'],
+  ])
+  expect(tournamentPanel().textContent).toContain('Winner: Sora')
+  tournamentPanel().querySelector('a[aria-label="Replay: Jun vs Kei"]').click(); await settle()
+  expect(get(navigation)).toMatchObject({ matchId: 8, ply: null })
+  expect(stateLabel()).toBe('Replay · ply 3')
+})
+
+it('updates the scoreboard from a live game to tied winners, with a way to return from new setup', async () => {
+  showcaseTournament.set(tournament('black_win', 'white_win', 'running')); await settle()
+  tournamentToggle().click(); await settle()
+  expect(tournamentPanel().textContent).not.toContain('winners')
+  expect(button('+ New tournament')).toBeUndefined()
+  showcaseTournament.set(tournament('black_win', 'white_win', 'draw')); await settle()
+  expect(tournamentPanel().textContent).toContain('Joint winners: Jun, Sora')
+  expect(standings().map(row => row.at(-1))).toEqual(['1.5', '1.5', '0'])
+  button('+ New tournament').click(); await settle()
+  expect(button('Queue tournament')).toBeDefined()
+  button('Back to results').click(); await settle()
+  expect(tournamentPanel().textContent).toContain('Joint winners: Jun, Sora')
+})
+
+it.each(['cancelled', 'abandoned', 'failed'])('does not crown a winner after a %s fixture', async status => {
+  showcaseTournament.set(tournament('white_win', 'black_win', status)); await settle()
+  tournamentToggle().click(); await settle()
+  expect(tournamentPanel().textContent).toContain('Incomplete — no winner')
+  expect(tournamentPanel().textContent).not.toContain('Winner: Kei')
+  expect(standings()[0]).toEqual(['Kei', '2', '0', '0', '2'])
+})
+
+it('distinguishes queue and engine stalls from live play and recovers when moves resume', async () => {
+  vi.useFakeTimers()
+  try {
+    showcaseTournament.set(tournament('draw', 'running', 'pending')); await settle()
+    tournamentToggle().click(); await settle()
+    vi.advanceTimersByTime(30000); await settle()
+    expect(tournamentPanel().textContent).toContain('No progress')
+    expect(tournamentPanel().querySelector('a[aria-label^="Watch live"]')).toBeNull()
+    showcaseGame.set({ ...match(), total_ply: 4 }); await settle()
+    expect(tournamentPanel().querySelector('a[aria-label^="Watch live"]')).not.toBeNull()
+    sidecarAlive.set(false); await settle()
+    expect(tournamentPanel().textContent).toContain('Stalled')
+    expect(tournamentPanel().querySelector('a[aria-label^="Watch live"]')).toBeNull()
+  } finally { vi.useRealTimers() }
 })

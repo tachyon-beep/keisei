@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from keisei.config import ConcurrencyConfig
-from keisei.db import _connect, init_db
+from keisei.db import _connect, init_db, read_tournament_stats
 from keisei.db.tournament_queue import (
     claim_next_pairing,
     enqueue_pairings,
@@ -213,6 +213,14 @@ class TestBatchedLoop:
         status = get_round_status(db, round_id=1)
         assert status.get("done", 0) == 8
         assert status.get("pending", 0) == 12
+        stats = read_tournament_stats(db)
+        assert stats is not None
+        assert stats["pairings_completed"] == 8
+        assert stats["sidecar"]["pending"] == 12
+        assert stats["sidecar"]["completed_rounds"] == 0
+        assert stats["sidecar"]["round"] == {
+            "round_id": 1, "requested": 20, "completed": 8, "failed": 0, "expired": 0,
+        }
 
     def test_multiple_iterations_drain_queue(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
@@ -246,6 +254,10 @@ class TestBatchedLoop:
         assert len(pool.run_round_calls[1]) == 4
         status = get_round_status(db, round_id=1)
         assert status.get("done", 0) == 12
+        stats = read_tournament_stats(db)
+        assert stats is not None
+        assert stats["sidecar"]["completed_rounds"] == 1
+        assert stats["sidecar"]["round"]["completed"] == 12
 
     def test_elo_updated_for_each_result(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
@@ -514,9 +526,46 @@ class TestBatchedLoop:
         status = get_round_status(db, round_id=1)
         assert status.get("done", 0) == 1
         assert status.get("failed", 0) == 1
+        stats = read_tournament_stats(db)
+        assert stats is not None
+        assert stats["sidecar"]["round"]["failed"] == 1
+        assert stats["sidecar"]["round"]["completed"] == 1
 
 
 class TestLifecycle:
+    def test_heartbeat_continues_during_play(
+        self, db: str, league_dir: str, concurrency: ConcurrencyConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from keisei.training import tournament_runner
+
+        ids = _seed_entries(db)
+        _set_current_epoch(db, 5)
+        enqueue_pairings(db, round_id=1, epoch=5, pairings=[(ids[0], ids[1], 3)])
+        refreshed = threading.Event()
+        stop = threading.Event()
+        pool = _FakePool(concurrency)
+        run = pool.run_round
+        write = tournament_runner.write_worker_heartbeat
+
+        def heartbeat(*args: Any, **kwargs: Any) -> None:
+            write(*args, **kwargs)
+            if get_round_status(db, 1) == {"playing": 1}:
+                refreshed.set()
+
+        def play(*args: Any, **kwargs: Any) -> Any:
+            try:
+                assert refreshed.wait(3)
+                return run(*args, **kwargs)
+            finally:
+                stop.set()
+
+        monkeypatch.setattr(tournament_runner, "HEARTBEAT_INTERVAL_SECONDS", 0.02)
+        monkeypatch.setattr(tournament_runner, "write_worker_heartbeat", heartbeat)
+        monkeypatch.setattr(pool, "run_round", play)
+        _make_worker(db, league_dir, concurrency, pool=pool, stop_event=stop).run()
+        assert get_round_status(db, 1) == {"done": 1}
+        assert refreshed.is_set()
+
     def test_graceful_stop_on_event(
         self, db: str, league_dir: str, concurrency: ConcurrencyConfig,
     ) -> None:

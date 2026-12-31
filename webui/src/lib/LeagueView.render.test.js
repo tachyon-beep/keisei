@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { tick } from 'svelte'
 import LeagueView from './LeagueView.svelte'
-import { leagueEntries, headToHeadRaw, gauntletResults, eloHistory, focusedEntryId } from '../stores/league.js'
+import { leagueEntries, headToHeadRaw, gauntletResults, eloHistory, focusedEntryId, tournamentStats } from '../stores/league.js'
+import { connectionState } from './ws.js'
 import { selectEntry, navigation } from '../stores/navigation.js'
 import { get } from 'svelte/store'
 vi.mock('uplot', () => ({ default: class {} }))
@@ -20,7 +21,36 @@ beforeEach(async () => {
   component = new LeagueView({ target: document.body })
   await settle()
 })
-afterEach(() => { component.$destroy(); document.body.innerHTML = ''; vi.unstubAllGlobals() })
+afterEach(() => {
+  component.$destroy()
+  tournamentStats.set(null)
+  connectionState.set('connecting')
+  document.body.innerHTML = ''
+  vi.unstubAllGlobals()
+})
+it('reports an active league round separately from the preceding worker batch', async () => {
+  connectionState.set('connected')
+  tournamentStats.set({
+    games_per_min: 12, active_slots: 2, pairings_completed: 4, pairings_requested: 4,
+    sidecar: { online_workers: 1, pending: 2, claimed: 1, round: { round_id: 12, completed: 4, requested: 7 } },
+  })
+  await settle()
+  const strip = document.querySelector('[aria-label="League tournaments"]')
+  expect(strip.textContent).toContain('1 worker online')
+  expect(strip.textContent).toContain('Round 12 · 4/7 pairings completed')
+  expect(strip.textContent).toContain('1 claimed · 2 queued')
+  expect(document.querySelector('.completed-round').textContent).toContain('Last worker batch')
+  connectionState.set('reconnecting')
+  await settle()
+  expect(strip.textContent).not.toContain('worker online')
+  connectionState.set('connected')
+  tournamentStats.set({ sidecar: { online_workers: 0, pending: 2, claimed: 0, round: null } })
+  await settle()
+  expect(strip.textContent).toContain('No recent worker heartbeat')
+  expect(document.querySelector('.completed-round')).toBeNull()
+  strip.querySelector('button').click()
+  expect(get(navigation).view).toBe('showcase')
+})
 const row = id => document.querySelector(`[data-entry-id="${id}"]`)
 it('focuses detail on explicit opening and restores the initiating entry after sorting', async () => {
   row(1).focus(); row(1).click(); await settle()

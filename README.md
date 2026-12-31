@@ -261,6 +261,22 @@ The engine replays each game to generate observations, legal move targets,
 mover-relative outcomes and material scores. Regenerate old placeholder shards
 from their original game records; they cannot be used for pretraining.
 
+### League and exhibition tournaments
+
+```bash
+./run.sh keisei-league.toml --epochs 1000 --host 127.0.0.1 --port 8741
+```
+
+Use **League** to follow automatic rated rounds, worker availability, queued
+pairings and historical benchmarks. The last batch measures throughput; a
+round can take several batches. Sidecar rounds start with three active players.
+
+Use **Watch match** for live exhibitions or a three-player round robin. Each
+player gets one game as Black and one as White. Exhibitions do not affect
+league ratings or training. The CPU showcase runner is separate from the
+rated tournament worker. The launcher starts both unless `--no-showcase` or
+`--no-tournament` is specified.
+
 ### Checking playing strength
 
 Compare frozen checkpoints under the same game limit and seed:

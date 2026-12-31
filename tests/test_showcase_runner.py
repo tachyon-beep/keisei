@@ -69,7 +69,7 @@ def mock_spectator_env() -> MagicMock:
 
     env.step.side_effect = mock_step
     env.reset.side_effect = mock_reset
-    env.legal_actions.return_value = [42, 100, 200]
+    env.legal_moves_with_usi.return_value = [(42, "7g7f"), (100, "8h2b+"), (200, "P*5e")]
     env.get_observation.return_value = np.zeros((50, 9, 9), dtype=np.float32)
     # is_over is a @property (#[getter]) on real SpectatorEnv — use PropertyMock
     type(env).is_over = property(lambda self: move_count >= 3)
@@ -85,7 +85,8 @@ def mock_model() -> MagicMock:
 
     def mock_forward(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch = obs.shape[0]
-        policy = torch.randn(batch, 13527)
+        policy = torch.zeros(batch, 13527)
+        policy[:, 100] = 0.5
         value = torch.tensor([[0.3]])
         return policy, value
 
@@ -118,6 +119,7 @@ class TestShowcaseRunner:
 
         mock_entry = {"elo_rating": 1500.0, "display_name": "TestModel"}
         with patch.object(runner, "_create_env", return_value=mock_spectator_env), \
+             patch.object(runner, "_get_delay", return_value=0), \
              patch.object(runner, "_load_models", return_value=(mock_model, mock_model, "resnet", "resnet", mock_entry, mock_entry)):
             match = claim_next_match(db)
             runner._run_game(match)
@@ -135,6 +137,12 @@ class TestShowcaseRunner:
             assert evaluation["player"] != move["current_player"]
             assert evaluation["score"] == pytest.approx(0.65)
             assert move["value_estimate"] == pytest.approx(0.65)
+            candidates = json.loads(move["top_candidates"])
+            assert candidates[0]["usi"] == "8h2b+"
+            assert {c["action"]: c["usi"] for c in candidates} == {42: "7g7f", 100: "8h2b+", 200: "P*5e"}
+            chosen = next(c for c in candidates if c["action"] == move["action_index"])
+            assert move["move_usi"] == chosen["usi"]
+            assert json.loads(move["move_heatmap_json"])[move["move_usi"]] == pytest.approx(chosen["probability"], abs=0.00005)
 
     def test_heartbeat_written(self, db: str) -> None:
         runner = ShowcaseRunner(db_path=db)

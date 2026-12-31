@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **League tournaments** show worker availability, queue depth and round progress separately from batch throughput. Watch match supports unrated three-player tournaments with standings and replays.
+- Reduced GPU memory pressure across repeated PPO updates by reusing the training stream for rollout transfers.
 - `keisei-prepare-sl` now replays CSA and SFEN games with the native engine. Rebuild `shogi-gym` and regenerate old placeholder datasets before training.
 - Historical checkpoint benchmarks in sidecar tournaments and reproducible head-to-head evaluation with checkpoint dimensions, confidence intervals and separate truncation counts.
 - Training diagnostics for W/D/L accuracy, calibration and loss, material loss, label coverage, entropy coefficient, approximate KL, clipping and explained variance.

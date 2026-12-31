@@ -1,7 +1,7 @@
 <script>
   import { onDestroy, tick } from 'svelte'
   import { showcaseGame, showcaseMoves, sidecarAlive, showcaseHeatmapEnabled } from '../stores/showcase.js'
-  import { navigation, setReplayPly, watchLatestMatch } from '../stores/navigation.js'
+  import { navigation, selectMatch, setReplayPly, watchLatestMatch } from '../stores/navigation.js'
   import { createViewedMatch } from '../stores/viewedMatch.js'
   import { safeParse } from './safeParse.js'
   import { parseUsi } from './usiCoords.js'
@@ -12,6 +12,7 @@
   import PieceTray from './PieceTray.svelte'
   import MoveLog from './MoveLog.svelte'
   import MatchControls from './MatchControls.svelte'
+  import ShowcaseTournament from './ShowcaseTournament.svelte'
   import CommentaryPanel from './CommentaryPanel.svelte'
   import WinProbGraph from './WinProbGraph.svelte'
   import MatchQueue from './MatchQueue.svelte'
@@ -24,6 +25,8 @@
   let announcement = ''
   let previousMove = ''
   let copyFeedback = ''
+  let setup = null
+  let showcaseElement
   let contentElement
   let boardElement
   let boardSize = null
@@ -67,7 +70,7 @@
   $: viewerState = $viewed.archived ? `Replay · ply ${move?.ply ?? 0}` : !$viewed.following ? `Paused at ply ${move?.ply ?? 0}` : finished ? 'Finished' : 'Live'
   $: tailLabel = finished || $viewed.archived ? 'Latest move' : 'Live'
   $: evaluation = validateEvaluation(move)
-  $: moveHistoryJson = JSON.stringify(moves.map(m => ({ action: m.action_index, notation: m.usi_notation || m.move_usi })))
+  $: moveHistoryJson = moves.map(m => ({ notation: m.usi_notation || m.move_usi, usi: m.move_usi }))
   $: coords = parseUsi(move?.move_usi || move?.usi_notation || '')
   $: heatmap = (() => {
     if (!$showcaseHeatmapEnabled) return null
@@ -113,6 +116,11 @@
     else if (action === 'pause') toggleFollowing()
     else if (action === 'heatmap') showcaseHeatmapEnabled.update(value => !value)
   }
+  function watchFixture(event) {
+    setup = 'closed'
+    selectMatch(event.detail)
+    showcaseElement.focus()
+  }
   async function copyLink() {
     const url = new URL(window.location.href)
     url.searchParams.set('view','showcase')
@@ -124,11 +132,12 @@
   }
 </script>
 
-<div id="showcase-main" class="showcase-view" role="tabpanel" tabindex="-1" aria-labelledby="tab-showcase">
+<div bind:this={showcaseElement} id="showcase-main" class="showcase-view" role="tabpanel" tabindex="-1" aria-labelledby="tab-showcase">
   <div class="sr-only" role="status">{announcement}</div>
   <ShowcaseStatsBanner />
   {#if !$sidecarAlive}<p class="offline-banner" role="alert"><strong>Match engine is offline.</strong> Saved matches remain available. Start the sidecar to enable live matches.</p>{/if}
-  <MatchControls collapsed={game != null} archived={$viewed.archived} />
+  <MatchControls collapsed={game != null} archived={$viewed.archived} bind:setup />
+  {#if setup === 'tournament'}<ShowcaseTournament on:watch={watchFixture} />{/if}
   {#if $viewed.loading}<p class="notice" role="status">Loading saved match…</p>
   {:else if $viewed.error}<div class="notice" role="alert"><p>{$viewed.error}</p>{#if $viewed.canRetry}<button on:click={viewed.retry}>Retry saved match</button>{/if}<button on:click={watchLatestMatch}>Watch latest match</button></div>
   {:else if game}
@@ -171,7 +180,7 @@
         <MoveLog {moveHistoryJson} interactive={true} selectedIdx={selectedMoveIdx} following={$viewed.following} {tailLabel} on:select={event => selectIndex(event.detail.idx)} />
       </aside>
     </main>
-  {:else}<main class="no-game"><h2>No match available</h2><p>Choose two league players in New match to watch them play. Connect to the server and start the sidecar if the engine is offline.</p></main>{/if}
+  {:else if setup !== 'tournament'}<main class="no-game"><h2>No match available</h2><p>Choose New match for two players or Tournament for a three-player round robin.</p></main>{/if}
   <MatchQueue />
 </div>
 

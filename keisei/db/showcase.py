@@ -6,6 +6,7 @@ import os
 import random
 import sqlite3
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,15 @@ CREATE INDEX IF NOT EXISTS idx_showcase_queue_status ON showcase_queue(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_showcase_queue_one_running
     ON showcase_queue(status) WHERE status = 'running';
 
+CREATE TABLE IF NOT EXISTS showcase_tournament_games (
+    queue_id        INTEGER PRIMARY KEY REFERENCES showcase_queue(id),
+    tournament_id   INTEGER NOT NULL REFERENCES showcase_queue(id),
+    name_black      TEXT NOT NULL,
+    name_white      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_showcase_tournament_games_tournament
+    ON showcase_tournament_games(tournament_id);
+
 CREATE TABLE IF NOT EXISTS showcase_games (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     queue_id        INTEGER NOT NULL REFERENCES showcase_queue(id),
@@ -43,6 +53,7 @@ CREATE TABLE IF NOT EXISTS showcase_games (
     total_ply       INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_showcase_games_status ON showcase_games(status);
+CREATE INDEX IF NOT EXISTS idx_showcase_games_queue ON showcase_games(queue_id);
 
 CREATE TABLE IF NOT EXISTS showcase_moves (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +83,12 @@ CREATE TABLE IF NOT EXISTS showcase_heartbeat (
 );
 """
 
+_INSERT_MATCH = (
+    "INSERT INTO showcase_queue (entry_id_1, entry_id_2, speed, status, requested_at) "
+    "VALUES (?, ?, ?, 'pending', ?)"
+)
+
+VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 MAX_SHOWCASE_QUEUE_DEPTH = 5
 MAX_SAVED_GAME_MOVES = 2048
 MAX_RETRIES = 3
@@ -98,6 +115,19 @@ def _retry_write(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] | d
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+def parse_showcase_id(value: object) -> int | None:
+    """Accept positive SQLite IDs, without coercing booleans or floats."""
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 0 < value <= 2**63 - 1 else None
+
+
+def _require_pending_slots(conn: sqlite3.Connection, slots: int, max_pending: int) -> None:
+    pending = conn.execute("SELECT COUNT(*) FROM showcase_queue WHERE status = 'pending'").fetchone()[0]
+    if pending + slots > max_pending:
+        raise ValueError("Queue is full" if slots == 1 else "A tournament needs three free queue slots")
+
+
 def queue_match(
     db_path: str, entry_id_1: str, entry_id_2: str, speed: str,
     *, max_pending: int | None = None, validate_entries: bool = False,
@@ -109,22 +139,65 @@ def queue_match(
         conn.execute("BEGIN IMMEDIATE")
         if validate_entries:
             found = conn.execute(
-                "SELECT COUNT(*) FROM league_entries WHERE id IN (?, ?)",
+                "SELECT COUNT(*) FROM league_entries WHERE id IN (?, ?) AND status = 'active'",
                 (entry_id_1, entry_id_2),
             ).fetchone()[0]
             if found != 2:
-                raise ValueError("Both league entries must exist")
+                raise ValueError("Both league entries must be active")
         if max_pending is not None:
-            pending = conn.execute(
-                "SELECT COUNT(*) FROM showcase_queue WHERE status = 'pending'"
-            ).fetchone()[0]
-            if pending >= max_pending:
-                raise ValueError("Queue is full")
-        cursor = _retry_write(conn,
-            "INSERT INTO showcase_queue (entry_id_1, entry_id_2, speed, status, requested_at) VALUES (?, ?, ?, 'pending', ?)",
-            (entry_id_1, entry_id_2, speed, _now_iso()))
+            _require_pending_slots(conn, 1, max_pending)
+        cursor = _retry_write(conn, _INSERT_MATCH, (entry_id_1, entry_id_2, speed, _now_iso()))
         assert cursor.lastrowid is not None
         return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def queue_tournament(db_path: str, entry_ids: Sequence[int | str], speed: str) -> tuple[int, list[int]]:
+    """Reserve an entire unrated, color-balanced round robin in one transaction."""
+    if not isinstance(speed, str) or speed not in VALID_SPEEDS:
+        raise ValueError("Invalid speed")
+    if not isinstance(entry_ids, (list, tuple)) or len(entry_ids) != 3:
+        raise ValueError("Choose exactly three players")
+    a, b, c = map(parse_showcase_id, entry_ids)
+    if a is None or b is None or c is None:
+        raise ValueError("Player IDs must be positive integers")
+    if len({a, b, c}) != 3:
+        raise ValueError("Choose three different players")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM showcase_queue q JOIN showcase_tournament_games t ON t.queue_id = q.id "
+            "WHERE q.status IN ('pending', 'running') LIMIT 1"
+        ).fetchone():
+            raise ValueError("A showcase tournament is already in progress")
+        _require_pending_slots(conn, 3, MAX_SHOWCASE_QUEUE_DEPTH)
+        names = {
+            row["id"]: row["display_name"] or row["architecture"] or f"#{row['id']}"
+            for row in conn.execute(
+                "SELECT id, display_name, architecture FROM league_entries "
+                "WHERE id IN (?, ?, ?) AND status = 'active'", (a, b, c),
+            )
+        }
+        if len(names) != 3:
+            raise ValueError("All three league entries must be active")
+
+        # FIFO queue IDs fix the schedule order. The first ID also identifies
+        # the tournament, and the names survive later roster changes.
+        now = _now_iso()
+        queue_ids: list[int] = []
+        for black, white in ((a, b), (b, c), (c, a)):
+            cursor = conn.execute(_INSERT_MATCH, (str(black), str(white), speed, now))
+            assert cursor.lastrowid is not None
+            queue_ids.append(cursor.lastrowid)
+            conn.execute(
+                "INSERT INTO showcase_tournament_games (queue_id, tournament_id, name_black, name_white) "
+                "VALUES (?, ?, ?, ?)", (cursor.lastrowid, queue_ids[0], names[black], names[white]),
+            )
+        conn.commit()
+        return queue_ids[0], queue_ids
     finally:
         conn.close()
 
@@ -145,12 +218,43 @@ def claim_next_match(db_path: str) -> dict[str, Any] | None:
         conn.close()
 
 
+def _read_queue(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM showcase_queue WHERE status IN ('pending', 'running') ORDER BY id")
+    return [dict(row) for row in rows]
+
+
 def read_queue(db_path: str) -> list[dict[str, Any]]:
     """Read active queue entries (pending + running). Cancelled/completed are excluded."""
     conn = _connect(db_path)
     try:
-        rows = conn.execute("SELECT * FROM showcase_queue WHERE status IN ('pending', 'running') ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        return _read_queue(conn)
+    finally:
+        conn.close()
+
+
+def read_queue_and_tournament(db_path: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Read active slots and the latest schedule (including finished games) together."""
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN")
+        queue = _read_queue(conn)
+        # The runner finishes a queue row even if loading the models failed
+        # before a game existed. Only a recorded outcome can score points.
+        rows = conn.execute(
+            """SELECT t.queue_id, q.entry_id_1, q.entry_id_2, t.name_black, t.name_white,
+                      g.id AS game_id,
+                      CASE WHEN g.status IN ('black_win', 'white_win', 'draw', 'abandoned') THEN g.status
+                           WHEN q.status IN ('pending', 'running', 'cancelled') THEN q.status
+                           ELSE 'failed' END AS status
+               FROM showcase_tournament_games t
+               JOIN showcase_queue q ON q.id = t.queue_id
+               LEFT JOIN showcase_games g ON g.queue_id = t.queue_id
+               WHERE t.tournament_id = (SELECT MAX(tournament_id) FROM showcase_tournament_games)
+               ORDER BY t.queue_id"""
+        )
+        games = [dict(row) for row in rows]
+        tournament = {"id": games[0]["queue_id"], "games": games} if games else None
+        return queue, tournament
     finally:
         conn.close()
 

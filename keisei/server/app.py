@@ -32,6 +32,9 @@ from keisei.db import (
 from keisei.db.gauntlet import read_gauntlet_history
 from keisei.db.showcase import (
     MAX_SHOWCASE_QUEUE_DEPTH,
+    VALID_SPEEDS,
+    parse_showcase_id,
+    queue_tournament,
     read_all_showcase_moves,
     read_latest_showcase_game,
     read_saved_showcase_game,
@@ -48,7 +51,7 @@ from keisei.db.showcase import (
     read_heartbeat as showcase_read_heartbeat,
 )
 from keisei.db.showcase import (
-    read_queue as showcase_read_queue,
+    read_queue_and_tournament as showcase_read_queue_and_tournament,
 )
 from keisei.db.showcase import (
     update_queue_speed as showcase_update_speed,
@@ -63,7 +66,6 @@ ALLOWED_HOSTS = frozenset({"keisei.foundryside.dev", "192.168.1.240", "127.0.0.1
 # Superset for use in tests — includes synthetic hostnames from test clients
 TEST_ALLOWED_HOSTS = ALLOWED_HOSTS | {"testserver", "test"}
 SHOWCASE_POLL_INTERVAL_S = 0.5
-VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 LEAGUE_POLL_INTERVAL_S = 5.0
 POLL_BATCH_SIZE = 100
 HEARTBEAT_STALE_S = 30
@@ -343,12 +345,13 @@ async def _poll_and_push(
     style_profiles = await asyncio.to_thread(read_style_profiles, db_path)
     head_to_head = await asyncio.to_thread(read_head_to_head, db_path)
 
-    # Showcase init data
+    # Read the schedule before the stream so it cannot announce a result
+    # ahead of the corresponding final game update.
+    showcase_queue, tournament = await asyncio.to_thread(showcase_read_queue_and_tournament, db_path)
     showcase_game = await asyncio.to_thread(read_latest_showcase_game, db_path)
     showcase_moves: list[dict[str, Any]] = []
     if showcase_game:
         showcase_moves = await asyncio.to_thread(read_all_showcase_moves, db_path, showcase_game["id"])
-    showcase_queue = await asyncio.to_thread(showcase_read_queue, db_path)
     showcase_hb = await asyncio.to_thread(showcase_read_heartbeat, db_path)
     showcase_alive = False
     if showcase_hb:
@@ -380,6 +383,7 @@ async def _poll_and_push(
             "game": dict(showcase_game) if showcase_game else None,
             "moves": showcase_moves,
             "queue": showcase_queue,
+            "tournament": tournament,
             "sidecar_alive": showcase_alive,
         },
     })
@@ -491,16 +495,6 @@ async def _command_reply(
     await _send_json(ws, send_lock, message)
 
 
-def _positive_id(value: Any) -> int | None:
-    # Reject bool/float instead of silently coercing a different queue/entry ID.
-    if type(value) is int:
-        return value if 0 < value <= 2**63 - 1 else None
-    if isinstance(value, str) and value.isascii() and value.isdecimal():
-        parsed = int(value)
-        return parsed if 0 < parsed <= 2**63 - 1 else None
-    return None
-
-
 async def _receive_commands(ws: WebSocket, send_lock: asyncio.Lock, db_path: str) -> None:
     """Reject malformed commands while keeping the connection usable."""
     while True:
@@ -520,6 +514,8 @@ async def _receive_commands(ws: WebSocket, send_lock: asyncio.Lock, db_path: str
         try:
             if msg_type == "request_showcase_match":
                 await _handle_match_request(ws, send_lock, db_path, data)
+            elif msg_type == "request_showcase_tournament":
+                await _handle_tournament_request(ws, send_lock, db_path, data)
             elif msg_type == "change_showcase_speed":
                 await _handle_speed_change(ws, send_lock, db_path, data)
             elif msg_type == "cancel_showcase_match":
@@ -534,8 +530,8 @@ async def _receive_commands(ws: WebSocket, send_lock: asyncio.Lock, db_path: str
 
 
 async def _handle_match_request(ws: WebSocket, send_lock: asyncio.Lock, db_path: str, data: dict[str, Any]) -> None:
-    entry_id_1 = _positive_id(data.get("entry_id_1"))
-    entry_id_2 = _positive_id(data.get("entry_id_2"))
+    entry_id_1 = parse_showcase_id(data.get("entry_id_1"))
+    entry_id_2 = parse_showcase_id(data.get("entry_id_2"))
     speed = data.get("speed", "normal")
     error = None
     if not isinstance(speed, str) or speed not in VALID_SPEEDS:
@@ -561,8 +557,26 @@ async def _handle_match_request(ws: WebSocket, send_lock: asyncio.Lock, db_path:
     })
 
 
+async def _handle_tournament_request(ws: WebSocket, send_lock: asyncio.Lock, db_path: str, data: dict[str, Any]) -> None:
+    request_id = data.get("request_id")
+    try:
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("A tournament request needs a request_id")
+        if data.keys() - {"type", "entry_ids", "speed", "request_id"}:
+            raise ValueError("Unexpected tournament options")
+        tournament_id, queue_ids = await asyncio.to_thread(
+            queue_tournament, db_path, data.get("entry_ids", ()), data.get("speed", ""),
+        )
+    except ValueError as exc:
+        await _command_reply(ws, send_lock, data, {"type": "showcase_error", "error": str(exc)})
+        return
+    await _command_reply(ws, send_lock, data, {
+        "type": "showcase_tournament_queued", "tournament_id": tournament_id, "queue_ids": queue_ids,
+    })
+
+
 async def _handle_speed_change(ws: WebSocket, send_lock: asyncio.Lock, db_path: str, data: dict[str, Any]) -> None:
-    queue_id = _positive_id(data.get("queue_id"))
+    queue_id = parse_showcase_id(data.get("queue_id"))
     speed = data.get("speed", "")
     error = None
     if not isinstance(speed, str) or speed not in VALID_SPEEDS:
@@ -578,7 +592,7 @@ async def _handle_speed_change(ws: WebSocket, send_lock: asyncio.Lock, db_path: 
 
 
 async def _handle_cancel(ws: WebSocket, send_lock: asyncio.Lock, db_path: str, data: dict[str, Any]) -> None:
-    queue_id = _positive_id(data.get("queue_id"))
+    queue_id = parse_showcase_id(data.get("queue_id"))
     error = None
     if queue_id is None:
         error = "queue_id must be a positive integer"
@@ -607,8 +621,8 @@ async def _poll_showcase(
     while True:
         await asyncio.sleep(SHOWCASE_POLL_INTERVAL_S)
 
+        queue, tournament = await asyncio.to_thread(showcase_read_queue_and_tournament, db_path)
         game = await asyncio.to_thread(read_latest_showcase_game, db_path)
-        queue = await asyncio.to_thread(showcase_read_queue, db_path)
         hb = await asyncio.to_thread(showcase_read_heartbeat, db_path)
 
         alive = False
@@ -649,11 +663,11 @@ async def _poll_showcase(
                 })
 
         active_game_id = game_id if game and game["status"] == "in_progress" else None
-        status_fingerprint = (active_game_id, json.dumps(queue, sort_keys=True), alive)
+        status_fingerprint = (active_game_id, queue, tournament, alive)
         if status_fingerprint != last_status_fingerprint:
             last_status_fingerprint = status_fingerprint
             await _send_json(ws, send_lock, {
-                "type": "showcase_status", "queue": queue,
+                "type": "showcase_status", "queue": queue, "tournament": tournament,
                 "active_game_id": active_game_id, "sidecar_alive": alive,
             })
 

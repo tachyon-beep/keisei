@@ -39,6 +39,21 @@ it('commentary uses supplied archived evaluation and shows no neutral legacy fal
   expect(document.body.textContent).toContain('Estimate unavailable')
   expect(document.querySelector('.eval-bar-fill')).toBeNull()
 })
+it('commentary reports the sampled probability outside the top three without inventing a zero for older games', async () => {
+  const move = { ...makeMove(1, 'black', 0.8), move_usi: '7g7f', action_index: 42,
+    top_candidates: [{ action: 17, usi: 'a17', probability: 0.3 }] }
+  mount(CommentaryPanel, { displayedMove: { ...move, move_heatmap_json: '{"7g7f":0.015}' } })
+  expect(document.querySelector('.last-move').textContent).toContain('(1.5%)')
+  expect(document.querySelector('.move-name').textContent).toBe('Notation unavailable')
+  expect(document.querySelector('.chosen')).toBeNull()
+  component.$set({ displayedMove: move })
+  await tick()
+  expect(document.querySelector('.last-move').textContent).not.toContain('%')
+  component.$set({ displayedMove: { ...move, top_candidates: '[{"action":42,"usi":"7g7f","probability":0.24}]' } })
+  await tick()
+  expect(document.querySelector('.chosen .move-name').textContent).toBe('7g7f')
+  expect(document.querySelector('.last-move').textContent).toContain('(24.0%)')
+})
 it('graph plots pre-move Black values and gaps and exposes native selection buttons', async () => {
   const moves = [makeMove(1, 'black', 0.8), makeMove(2, 'white', 0.8), { ply: 3 }]
   showcaseSelectedPly.set(7)

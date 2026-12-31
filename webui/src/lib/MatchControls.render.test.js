@@ -47,6 +47,16 @@ it('renders server rejection and retains the confirmed speed', async () => {
   expect(speedButton('normal').getAttribute('aria-pressed')).toBe('true')
 })
 
+it('describes engine delay increments for both current and future games', async () => {
+  for (const collapsed of [true, false]) {
+    component.$set({ collapsed })
+    await tick()
+    expect(speedButton('slow').title).toContain('4 s delay')
+    expect(speedButton('normal').title).toContain('2 s delay')
+    expect(speedButton('fast').title).toContain('0.5 s delay')
+  }
+})
+
 it('changes future-match preference locally when no game is running', async () => {
   showcaseGame.set(null)
   showcaseQueue.set([])

@@ -166,8 +166,8 @@ league = raw.get('league', {})
 tournament_mode = league.get('tournament_mode', 'in_process')
 tournament_enabled = str(league.get('tournament_enabled', False)).lower()
 tournament_device = league.get('tournament_device', 'cuda:1')
-# Also extract league_dir from the checkpoint_dir (it's the same parent)
-league_dir = str((config_dir / t.get('checkpoint_dir', 'checkpoints/')).resolve())
+# Match the trainer's OpponentStore directory, not its checkpoint parent.
+league_dir = str(Path(ckpt_dir) / 'league')
 
 print(f'DB_PATH={db_path!r}')
 print(f'CKPT_DIR={ckpt_dir!r}')

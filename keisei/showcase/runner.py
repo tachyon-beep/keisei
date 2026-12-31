@@ -144,37 +144,26 @@ class ShowcaseRunner:
                 )
                 inference_ms = int((time.monotonic() - start_ms) * 1000)
 
-                legal = env.legal_actions()
-                # Capture USIs for the heatmap before stepping — position must
-                # match the policy distribution we just computed.
+                # Keep the move names, probabilities and sampled move aligned to
+                # one pre-step position, including on White's turn and for drops.
                 legal_with_usi = env.legal_moves_with_usi()
-                mask = np.full(policy_logits.shape, -1e9)
-                mask[legal] = 0.0
-                masked_logits = policy_logits + mask
-
-                # Temperature-scaled softmax over legal moves only (S3: NaN guard)
-                scaled_logits = masked_logits / SAMPLING_TEMPERATURE
-                legal_logits = scaled_logits[legal]
+                legal = [action_id for action_id, _ in legal_with_usi]
+                legal_logits = policy_logits[legal].astype(np.float64, copy=False) / SAMPLING_TEMPERATURE
                 legal_probs = np.exp(legal_logits - legal_logits.max())
-                total = legal_probs.sum()
-                if total < 1e-10:
-                    legal_probs = np.ones(len(legal)) / len(legal)
-                else:
-                    legal_probs = legal_probs / total
+                legal_probs /= legal_probs.sum()
 
-                # Full probability array for top-candidates display
-                probs = np.zeros_like(scaled_logits)
-                probs[legal] = legal_probs
+                top_candidates = [
+                    {
+                        "action": legal_with_usi[idx][0],
+                        "usi": legal_with_usi[idx][1],
+                        "probability": round(float(legal_probs[idx]), 4),
+                    }
+                    for idx in np.argsort(legal_probs)[::-1][:3]
+                    if legal_probs[idx] > 0.001
+                ]
 
-                top_indices = np.argsort(probs)[::-1][:3]
-                top_candidates: list[dict[str, Any]] = []
-                for idx in top_indices:
-                    if probs[idx] > 0.001:
-                        top_candidates.append({"action": int(idx), "probability": round(float(probs[idx]), 4)})
-
-                # Sample from legal moves only (avoids illegal-action residual risk)
                 chosen_idx = int(np.random.choice(len(legal), p=legal_probs))
-                action = legal[chosen_idx]
+                action, chosen_usi_real = legal_with_usi[chosen_idx]
 
                 state = env.step(action)
                 ply = state["ply"]
@@ -184,20 +173,10 @@ class ShowcaseRunner:
                 else:
                     usi_notation = f"action_{action}"
 
-                # The 'usi_notation' field above is actually Hodges notation
-                # (e.g. 'P-9f') stored under a misleading legacy name. For the
-                # policy heatmap and frontend last-move highlighter we need real
-                # USI; derive it from the legal_with_usi list captured pre-step.
-                chosen_usi_real = next((u for i, u in legal_with_usi if i == action), "")
-
-                for tc in top_candidates:
-                    tc["usi"] = usi_notation if tc["action"] == action else f"a{tc['action']}"
-
-                # Build policy-preference heatmap for the chosen move's from-square / drop prefix.
                 heatmap = build_heatmap(
                     chosen_usi=chosen_usi_real,
                     legal_with_usi=legal_with_usi,
-                    probs={int(i): float(probs[i]) for i in legal},
+                    probs=dict(zip(legal, legal_probs, strict=True)),
                 )
 
                 write_showcase_move(

@@ -1,4 +1,4 @@
-"""Tournament stats singleton table — last-round runtime metrics for the dashboard."""
+"""Tournament throughput and live sidecar queue progress for the dashboard."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS tournament_stats (
 
 
 def write_tournament_stats(db_path: str, stats: object) -> None:
-    """Upsert latest tournament round stats (single-row table)."""
+    """Store the last in-process round or sidecar batch."""
     conn = _connect(db_path)
     try:
         duration = getattr(stats, "round_duration_s", 0.0)
@@ -59,12 +59,52 @@ def write_tournament_stats(db_path: str, stats: object) -> None:
 
 
 def read_tournament_stats(db_path: str) -> dict[str, Any] | None:
-    """Read latest tournament round stats. Returns None if no data yet."""
+    """Keep last-batch speed distinct from progress across all workers."""
     conn = _connect(db_path)
     try:
+        conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM tournament_stats WHERE id = 1").fetchone()
-        return dict(row) if row else None
-    except Exception:
-        return None
+        stats = dict(row) if row else {}
+        workers = conn.execute(
+            "SELECT COUNT(*) AS known, COUNT(*) FILTER (WHERE datetime(last_seen) >= datetime('now', '-60 seconds')) "
+            "AS online FROM tournament_worker_heartbeat"
+        ).fetchone()
+        # Prefer an active round, then waiting work, then the latest result.
+        # A sidecar can claim multiple batches for one round or mix rounds.
+        progress = conn.execute(
+            """SELECT round_id, COUNT(*) AS requested,
+                      SUM(status = 'done') AS completed, SUM(status = 'failed') AS failed,
+                      SUM(status = 'expired') AS expired
+               FROM tournament_pairing_queue
+               WHERE round_id = COALESCE(
+                   (SELECT MIN(round_id) FROM tournament_pairing_queue WHERE status = 'playing'),
+                   (SELECT MIN(round_id) FROM tournament_pairing_queue WHERE status = 'pending'),
+                   (SELECT MAX(round_id) FROM tournament_pairing_queue))
+               GROUP BY round_id"""
+        ).fetchone()
+        if workers["known"] or progress:
+            queue = conn.execute(
+                "SELECT COUNT(*) FILTER (WHERE status='pending') AS pending, "
+                "COUNT(*) FILTER (WHERE status='playing') AS claimed "
+                "FROM tournament_pairing_queue WHERE status IN ('pending', 'playing')"
+            ).fetchone()
+            benchmark = conn.execute(
+                "SELECT MIN(epoch) FROM tournament_gauntlet_queue WHERE status='playing'"
+            ).fetchone()[0]
+            # Several rounds can be dispatched for one epoch after a restart.
+            # COUNT(DISTINCT epoch) also includes partially finished rounds.
+            completed_rounds = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT round_id FROM tournament_pairing_queue "
+                "GROUP BY round_id HAVING MIN(status = 'done') = 1)"
+            ).fetchone()[0]
+            stats["sidecar"] = {
+                "online_workers": workers["online"],
+                "completed_rounds": completed_rounds,
+                "round": dict(progress) if progress else None,
+                "pending": queue["pending"],
+                "claimed": queue["claimed"],
+                "benchmark_epoch": benchmark,
+            }
+        return stats or None
     finally:
         conn.close()

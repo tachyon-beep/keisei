@@ -418,6 +418,23 @@ class TestTournamentStats:
         result = read_tournament_stats(str(db))
         assert result is None
 
+    def test_shows_live_or_stale_worker_before_first_result(self, db: Path) -> None:
+        import sqlite3
+
+        from keisei.db.tournament_queue import write_worker_heartbeat
+
+        write_worker_heartbeat(str(db), worker_id="worker", pid=1, device="cpu")
+        stats = read_tournament_stats(str(db))
+        assert stats is not None
+        assert stats["sidecar"]["online_workers"] == 1
+        assert stats["sidecar"]["round"] is None
+        assert "games_per_min" not in stats
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE tournament_worker_heartbeat SET last_seen = '2000-01-01T00:00:00Z'")
+        stats = read_tournament_stats(str(db))
+        assert stats is not None
+        assert stats["sidecar"]["online_workers"] == 0
+
     def test_write_and_read_round_trip(self, db: Path) -> None:
         """Write a RoundStats-like object, read it back, verify all fields."""
         from keisei.training.concurrent_matches import RoundStats

@@ -19,8 +19,8 @@ import argparse
 import logging
 import os
 import signal
+import sqlite3
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +28,7 @@ from typing import Any, Literal
 import torch
 
 from keisei.config import ConcurrencyConfig, DynamicConfig, GauntletConfig, RoleEloConfig, load_config
+from keisei.db.tournament import write_tournament_stats
 from keisei.db.tournament_queue import (
     ClaimedGauntlet,
     ClaimedPairing,
@@ -105,7 +106,6 @@ class TournamentWorker:
         self._stop_event = stop_event or threading.Event()
         self._vecenv_factory = vecenv_factory
         self._pairings_done = 0
-        self._last_heartbeat = 0.0
         self._pool = pool if pool is not None else ConcurrentMatchPool(concurrency)
 
         self.store = OpponentStore(db_path=db_path, league_dir=league_dir)
@@ -115,15 +115,21 @@ class TournamentWorker:
             if dynamic_config is not None and dynamic_config.training_enabled else None
         )
 
-    def _maybe_heartbeat(self) -> None:
-        now = time.monotonic()
-        if now - self._last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
-            write_worker_heartbeat(
-                self.db_path, worker_id=self.worker_id,
-                pid=os.getpid(), device=str(self.device),
-                pairings_done=self._pairings_done,
-            )
-            self._last_heartbeat = now
+    def _heartbeat(self) -> None:
+        write_worker_heartbeat(
+            self.db_path, worker_id=self.worker_id,
+            pid=os.getpid(), device=str(self.device),
+            pairings_done=self._pairings_done,
+        )
+
+    def _heartbeat_loop(self) -> None:
+        # CPU batches and historical gauntlets can outlast the stale-worker
+        # threshold. Each heartbeat uses its own connection, never the store.
+        while not self._stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                self._heartbeat()
+            except sqlite3.Error:
+                logger.exception("Failed to publish tournament heartbeat")
 
     def _startup_sweep(self) -> None:
         n = reset_stale_playing(self.db_path, worker_id=self.worker_id)
@@ -134,14 +140,13 @@ class TournamentWorker:
             )
 
     def run(self) -> None:
-        """Main loop: batch-claim → run_round → record → heartbeat → repeat."""
+        """Claim, play and record batches while publishing worker liveness."""
         logger.info(
             "Tournament worker %s starting on %s (parallel=%d, total_envs=%d)",
             self.worker_id, self.device,
             self.concurrency.parallel_matches, self.concurrency.total_envs,
         )
         self._startup_sweep()
-        self._maybe_heartbeat()
 
         if self._vecenv_factory is None:
             from shogi_gym import VecEnv
@@ -157,10 +162,11 @@ class TournamentWorker:
         vecenv = self._vecenv_factory()
 
         batch_size = BATCH_OVERCLAIM_FACTOR * self.concurrency.parallel_matches
-
+        self._heartbeat()
+        heartbeat = threading.Thread(target=self._heartbeat_loop, name="tournament-heartbeat", daemon=True)
+        heartbeat.start()
         try:
             while not self._stop_event.is_set():
-                self._maybe_heartbeat()
                 benchmark = claim_next_gauntlet(self.db_path, worker_id=self.worker_id)
                 if benchmark is not None:
                     self._play_gauntlet(vecenv, benchmark)
@@ -177,6 +183,8 @@ class TournamentWorker:
                     continue
                 self._play_batch(vecenv, batch)
         finally:
+            self._stop_event.set()
+            heartbeat.join()
             logger.info(
                 "Tournament worker %s stopping (%d pairings completed)",
                 self.worker_id, self._pairings_done,
@@ -361,6 +369,12 @@ class TournamentWorker:
             )
             mark_pairing_done(self.db_path, claim.id, status="failed")
 
+        # One batch can cover part of a round or span several rounds. Use it
+        # only for throughput; round completion comes from the durable queue.
+        try:
+            write_tournament_stats(self.db_path, stats)
+        except sqlite3.Error:
+            logger.exception("Failed to publish tournament batch statistics")
         if stats.round_duration_s > 0:
             logger.info(
                 "Batch complete: %d/%d pairings, %d games in %.1fs",

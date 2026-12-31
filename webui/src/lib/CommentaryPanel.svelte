@@ -2,6 +2,7 @@
   import { showcaseDisplayedMove, isScrubbing } from '../stores/showcase.js'
   import { notationStyle } from '../stores/notation.js'
   import { toJapanese } from './moveRows.js'
+  import { safeParse } from './safeParse.js'
   import NotationToggle from './NotationToggle.svelte'
   import { validateEvaluation } from './showcaseEvaluation.js'
 
@@ -9,25 +10,26 @@
   export let scrubbing = undefined
   $: move = displayedMove === undefined ? $showcaseDisplayedMove : displayedMove
   $: paused = scrubbing === undefined ? $isScrubbing : scrubbing
-  $: topCandidates = (() => {
-    if (!move?.top_candidates) return []
-    try {
-      const candidates = typeof move.top_candidates === 'string'
-        ? JSON.parse(move.top_candidates) : move.top_candidates
-      return Array.isArray(candidates) ? candidates.filter(c => c && Number.isFinite(c.probability)) : []
-    } catch { return [] }
-  })()
+  $: candidates = safeParse(move?.top_candidates, [])
+  $: topCandidates = Array.isArray(candidates) ? candidates.filter(c => isProbability(c?.probability)) : []
+  $: chosen = topCandidates.find(c => Number.isInteger(c.action) && Number.isInteger(move.action_index)
+    ? c.action === move.action_index
+    : c.usi && (c.usi === move.move_usi || c.usi === move.usi_notation))
+  // The heatmap includes the sampled move even when it wasn't in the top three.
+  $: sampled = move?.move_usi ? safeParse(move.move_heatmap_json, null)?.[move.move_usi] : null
+  $: probability = isProbability(sampled) ? sampled : chosen?.probability
   $: evaluation = validateEvaluation(move)
 
-  // Showcase moves only carry USI strings, so western/usi both render the raw
-  // USI; only the japanese style transforms file/rank to Japanese characters.
-  // Keeps the toggle in sync with MoveLog via the shared notationStyle store.
+  function isProbability(value) {
+    return Number.isFinite(value) && value >= 0 && value <= 1
+  }
+
   function formatMove(usi, style) {
-    if (!usi) return ''
+    if (!usi || /^a\d+$/.test(usi)) return 'Notation unavailable'
     return style === 'japanese' ? toJapanese(usi) : usi
   }
 
-  $: lastMoveText = formatMove(move?.usi_notation, $notationStyle)
+  $: lastMoveText = formatMove(($notationStyle === 'usi' && move?.move_usi) || move?.usi_notation || move?.move_usi, $notationStyle)
 </script>
 
 <div class="commentary" class:scrubbing={paused}>
@@ -53,15 +55,15 @@
     <div class="last-move">
       <span class="label">Last move</span>
       <span class="value">{lastMoveText}
-        {#if topCandidates.length > 0}
-          ({((topCandidates.find(c => c.usi === move.usi_notation)?.probability ?? 0) * 100).toFixed(1)}%)
+        {#if probability != null}
+          ({probability > 0 && probability < 0.001 ? '<0.1' : (probability * 100).toFixed(1)}%)
         {/if}
       </span>
     </div>
     <div class="candidates">
       <span class="label">Policy preferences before this move</span>
       {#each topCandidates as c, i}
-        <div class="candidate" class:chosen={c.usi === move.usi_notation}>
+        <div class="candidate" class:chosen={c === chosen}>
           <span class="rank">{i + 1}.</span>
           <span class="move-name">{formatMove(c.usi, $notationStyle)}</span>
           <span class="prob">{(c.probability * 100).toFixed(1)}%</span>

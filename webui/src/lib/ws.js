@@ -14,8 +14,8 @@ import {
   headToHeadRaw, leagueTotals, entryRecordsRaw, learnerRecentRecordRaw,
 } from '../stores/league.js'
 import {
-  showcaseGame, showcaseMoves, showcaseQueue, sidecarAlive,
-  resetShowcaseSelectionOnGameChange,
+  showcaseGame, showcaseMoves, showcaseQueue, showcaseTournament, sidecarAlive,
+  showcaseReconnecting, resetShowcaseSelectionOnGameChange,
 } from '../stores/showcase.js'
 
 const WS_URL = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`
@@ -92,6 +92,7 @@ export function connect() {
   }
 
   ws.onclose = () => {
+    showcaseReconnecting.set(true)
     if (get(showcaseCommandPending)) {
       finishCommand('error', 'Connection lost before confirmation. Check the match queue after reconnecting.')
     }
@@ -141,16 +142,17 @@ export function handleMessage(msg) {
       headToHeadRaw.set(msg.head_to_head || [])
       tournamentStats.set(msg.tournament_stats ?? null)
       styleProfilesRaw.set(msg.style_profiles || [])
-      // Showcase init (cold-start support)
-      if (msg.showcase) {
-        if (get(showcaseGame)?.id !== msg.showcase.game?.id) {
-          resetShowcaseSelectionOnGameChange(msg.showcase.game?.id ?? null)
-        }
-        showcaseGame.set(msg.showcase.game || null)
-        showcaseMoves.set(msg.showcase.moves || [])
-        showcaseQueue.set(msg.showcase.queue || [])
-        sidecarAlive.set(msg.showcase.sidecar_alive || false)
+      // A reconnect may be to a fresh run, including one with no showcase data.
+      if (get(showcaseGame)?.id !== msg.showcase?.game?.id) {
+        resetShowcaseSelectionOnGameChange(msg.showcase?.game?.id ?? null)
       }
+      showcaseGame.set(msg.showcase?.game ?? null)
+      showcaseMoves.set(msg.showcase?.moves ?? [])
+      showcaseQueue.set(msg.showcase?.queue ?? [])
+      showcaseTournament.set(msg.showcase?.tournament ?? null)
+      sidecarAlive.set(msg.showcase?.sidecar_alive ?? false)
+      if (get(showcaseCommandFeedback)?.kind === 'success') showcaseCommandFeedback.set(null)
+      showcaseReconnecting.set(false)
       break
 
     case 'game_update': {
@@ -241,6 +243,7 @@ export function handleMessage(msg) {
 
     case 'showcase_status':
       showcaseQueue.set(msg.queue || [])
+      showcaseTournament.set(msg.tournament ?? null)
       sidecarAlive.set(msg.sidecar_alive || false)
       // Keep the completed result available until the next game replaces it.
       // Only clear a stale in-progress board when the server reports no game.
@@ -251,11 +254,38 @@ export function handleMessage(msg) {
       }
       break
 
+    case 'showcase_tournament_queued': {
+      const pending = get(showcaseCommandPending)
+      if (pending?.type !== 'request_showcase_tournament' || pending.request_id !== msg.request_id) break
+      // An authoritative status can beat the acknowledgement. Never rewind a
+      // running fixture or reinsert games that already left the queue.
+      const latest = get(showcaseTournament)
+      if (!latest || latest.id < msg.tournament_id) {
+        const entries = get(leagueEntries)
+        const ids = pending.entry_ids.map(String)
+        const names = ids.map(id => entries.find(entry => String(entry.id) === id)?.display_name || `#${id}`)
+        const games = msg.queue_ids.map((queue_id, i) => {
+          const next = (i + 1) % ids.length
+          return {
+            queue_id, entry_id_1: ids[i], entry_id_2: ids[next],
+            name_black: names[i], name_white: names[next], status: 'pending', game_id: null,
+          }
+        })
+        showcaseTournament.set({ id: msg.tournament_id, games })
+        showcaseQueue.update(queue => [...queue, ...games.map(game => ({
+          id: game.queue_id, entry_id_1: game.entry_id_1, entry_id_2: game.entry_id_2,
+          status: game.status, speed: pending.speed,
+        }))])
+      }
+      finishCommand('success', `Tournament #${msg.tournament_id} queued · 3 games.`)
+      break
+    }
+
     case 'showcase_match_queued':
     case 'showcase_speed_changed':
     case 'showcase_match_cancelled': {
       const pending = get(showcaseCommandPending)
-      if (!pending || pending.request_id !== msg.request_id) break
+      if (!pending || pending.request_id !== msg.request_id || pending.type === 'request_showcase_tournament') break
       if (msg.type === 'showcase_speed_changed') {
         showcaseQueue.update(queue => queue.map(q => q.id === msg.queue_id ? { ...q, speed: msg.speed } : q))
         finishCommand('success', 'Playback speed updated.')
@@ -273,7 +303,7 @@ export function handleMessage(msg) {
     }
 
     case 'showcase_error':
-      if (get(showcaseCommandPending)?.request_id === msg.request_id) {
+      if (msg.request_id != null && get(showcaseCommandPending)?.request_id === msg.request_id) {
         finishCommand('error', msg.error || 'The match command was rejected.')
       }
       break

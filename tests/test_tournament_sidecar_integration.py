@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -209,11 +209,14 @@ def _run_sidecar(store: OpponentStore, stop_after_batches: int) -> None:
         role_elo_config=RoleEloConfig(historical_k=10.0),
         vecenv_factory=lambda: _OnePlyGames(stop, stop_after_batches),
     )
+    # Bound idle time on a dispatch regression without replacing Event.wait:
+    # the heartbeat thread also waits on this event during active games.
+    timeout = threading.Timer(10.0, stop.set)
+    timeout.start()
     try:
-        # End the poll loop if there is no work, even on a dispatch regression.
-        with patch.object(stop, "wait", side_effect=lambda _: stop.set()):
-            worker.run()
+        worker.run()
     finally:
+        timeout.cancel()
         worker.store.close()
 
 

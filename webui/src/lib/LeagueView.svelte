@@ -8,10 +8,14 @@
   import HistoricalLibrary from './HistoricalLibrary.svelte'
   import { focusedEntryId } from '../stores/league.js'
   import { tick } from 'svelte'
-  import { navigation, selectEntry } from '../stores/navigation.js'
+  import { navigation, selectEntry, watchLatestMatch } from '../stores/navigation.js'
+  import { connectionState } from './ws.js'
 
   $: stats = $leagueStats
   $: tStats = $tournamentStats
+  $: worker = tStats?.sidecar
+  $: round = worker?.round
+  $: connected = $connectionState === 'connected'
   $: learner = $learnerEntry
   $: learnerName = learner?.display_name || null
 
@@ -89,8 +93,8 @@
       </div>
       <div class="stat-card stat-trio">
         <div class="trio-item">
-          <span class="stat-value">{stats.totalRounds ?? '—'}</span>
-          <span class="stat-label">Rounds</span>
+          <span class="stat-value">{worker?.completed_rounds ?? stats.totalRounds ?? '—'}</span>
+          <span class="stat-label">{worker ? 'Completed rounds' : 'Rounds'}</span>
         </div>
         <span class="trio-sep" aria-hidden="true"></span>
         <div class="trio-item">
@@ -107,9 +111,9 @@
         <span class="stat-value">{stats.eloMin ?? '—'} – {stats.eloMax ?? '—'}</span>
         <span class="stat-label">Composite Elo · {stats.eloSpread ?? '—'} spread</span>
       </div>
-      {#if tStats}
+      {#if tStats?.games_per_min != null}
         <div class="stat-card completed-round">
-          <span class="stat-label">Last completed round</span>
+          <span class="stat-label">{worker ? 'Last worker batch' : 'Last completed round'}</span>
           <span class="stat-value">{Math.round(tStats.games_per_min)} <span class="round-unit">games/min</span></span>
           <span class="stat-label">Capacity · {tStats.active_slots} concurrent slots</span>
           {#if tStats.pairings_completed != null && tStats.pairings_requested != null}
@@ -122,6 +126,39 @@
       {/if}
     </div>
   {/if}
+
+  <section class="tournament-strip" aria-label="League tournaments">
+    <div>
+      <strong>League tournaments</strong>
+      {#if !connected}
+        <span class="warning">Reconnecting — results may be stale</span>
+      {:else if worker}
+        {#if worker.online_workers}
+          <span class="online">{worker.online_workers} {worker.online_workers === 1 ? 'worker' : 'workers'} online</span>
+        {:else}
+          <span class="warning">No recent worker heartbeat</span>
+        {/if}
+        {#if worker.benchmark_epoch != null}
+          <span>Historical benchmark · epoch {worker.benchmark_epoch}</span>
+        {/if}
+        {#if round}
+          <span>Round {round.round_id} · {round.completed}/{round.requested} pairings completed</span>
+          {#if round.failed || round.expired}
+            <span class="warning">{round.failed} failed · {round.expired} expired</span>
+          {/if}
+        {:else if stats && stats.poolSize < 3}
+          <span>Waiting for three active league players</span>
+        {:else}
+          <span>Waiting for the first round</span>
+        {/if}
+        <span>{worker.claimed} claimed · {worker.pending} queued</span>
+      {:else if !tStats}
+        <span>No tournament activity reported</span>
+      {/if}
+      <p>Rated rounds run automatically. Play an unrated exhibition in Watch match.</p>
+    </div>
+    <button class="watch-match" on:click={watchLatestMatch}>Watch match</button>
+  </section>
 
   <div class="league-grid" class:has-detail={$focusedEntryId != null}>
     <div class="left-col">
@@ -164,6 +201,34 @@
     overflow: visible;
   }
   .league-view:focus { outline: none; }
+
+  .tournament-strip, .tournament-strip > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+  }
+  .tournament-strip {
+    padding: 10px 14px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+  }
+  .tournament-strip > div { flex: 1 1 460px; }
+  .tournament-strip p { flex-basis: 100%; color: var(--text-muted); margin: 0; }
+  .online { color: var(--accent-teal); }
+  .warning { color: var(--accent-gold); }
+  .watch-match {
+    padding: 8px 14px;
+    min-height: 44px;
+    border: 1px solid var(--accent-gold);
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .watch-match:hover { background: var(--bg-tertiary); }
 
   .stats-banner {
     display: flex;

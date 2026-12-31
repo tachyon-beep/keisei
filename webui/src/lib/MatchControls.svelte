@@ -1,37 +1,37 @@
 <script>
   import { leagueEntries } from '../stores/league.js'
-  import { showcaseGame, showcaseQueue, queueDepth, sidecarAlive, showcaseSpeed } from '../stores/showcase.js'
+  import {
+    showcaseGame, showcaseQueue, queueDepth, SHOWCASE_QUEUE_LIMIT, sidecarAlive,
+    showcaseSpeed, showcaseSpeedDelays, showcaseTournamentStats, showcaseTournamentStalled, showcaseReconnecting,
+  } from '../stores/showcase.js'
   import { sendShowcaseCommand, connectionState, showcaseCommandPending, showcaseCommandFeedback } from './ws.js'
 
   let selectedEntry1 = ''
   let selectedEntry2 = ''
-  /**
-   * Whether to render the full setup form. When a match is in progress we
-   * collapse to a single "+ New match" button and the spectator UI gets the
-   * screen real estate. The user can expand explicitly.
-   */
   export let collapsed = false
   export let archived = false
-  let expanded = false
-
-  // Approximate ms-per-move so users understand what slow/normal/fast mean.
-  // Keep in sync with backend SHOWCASE_SPEEDS in keisei/showcase/runner.py if
-  // the table moves; this is purely informational.
-  const SPEED_HINTS = {
-    slow: '~2 s / move — easy to follow',
-    normal: '~700 ms / move — balanced',
-    fast: '~150 ms / move — quick games',
-  }
+  // With no explicit choice, give an existing game the screen space.
+  export let setup = null
+  const speeds = Object.keys(showcaseSpeedDelays)
+  $: openSetup = setup ?? (collapsed ? 'closed' : 'match')
+  $: connected = $connectionState === 'connected' && !$showcaseReconnecting
+  $: tournamentLabel = (() => {
+    const tournament = $showcaseTournamentStats
+    if (!tournament) return 'Tournament'
+    if (!tournament.active) return tournament.incomplete ? 'Tournament · Incomplete' : 'Tournament · Results'
+    if (!connected || $showcaseTournamentStalled) return 'Tournament · Stalled'
+    return tournament.running?.game_id ? 'Tournament · Live' : 'Tournament · Queued'
+  })()
 
   $: activeEntries = ($leagueEntries || []).filter(e => e.status === 'active')
   $: runningMatch = $showcaseQueue.find(q => q.status === 'running' && (!$showcaseGame || q.id === $showcaseGame.queue_id))
 
   // Keep local selection, connection and server confirmation state distinct.
   $: disabledReason = (() => {
-    if ($connectionState !== 'connected') return 'Connect to the server before starting a match.'
+    if (!connected) return 'Connect to the server before starting a match.'
     if ($showcaseCommandPending) return 'Waiting for the server to confirm the previous command.'
     if (!$sidecarAlive) return 'Showcase engine is offline — start the sidecar to enable matches.'
-    if ($queueDepth >= 5) return `Queue is full (${$queueDepth} pending). Wait for one to start before adding more.`
+    if ($queueDepth >= SHOWCASE_QUEUE_LIMIT) return `Queue is full (${$queueDepth} pending). Wait for one to start before adding more.`
     if (!selectedEntry1 || !selectedEntry2) return 'Pick a player for both Black and White.'
     if (selectedEntry1 === selectedEntry2) return 'Black and White must be different players.'
     if (!activeEntries.some(e => String(e.id) === selectedEntry1) || !activeEntries.some(e => String(e.id) === selectedEntry2)) return 'A selected player is no longer active. Pick both players again.'
@@ -47,7 +47,7 @@
       entry_id_2: selectedEntry2,
       speed: $showcaseSpeed,
     })
-    if (sent && collapsed) expanded = false
+    if (sent) setup = null
   }
 
   function changeSpeed(newSpeed) {
@@ -55,42 +55,40 @@
     sendShowcaseCommand({ type: 'change_showcase_speed', queue_id: runningMatch.id, speed: newSpeed })
   }
 
-  function toggleExpanded() {
-    expanded = !expanded
+  function toggleSetup(panel) {
+    setup = openSetup === panel ? 'closed' : panel
   }
 </script>
 
-{#if collapsed && !expanded}
-  <div class="collapsed-row">
-    <button
-      class="new-match-btn"
-      on:click={toggleExpanded}
-      aria-label="Open match setup form"
-    >
-      + New match
-    </button>
+<div class="setup-bar">
+  <button
+    class="setup-btn"
+    on:click={() => toggleSetup('match')}
+    aria-expanded={openSetup === 'match'}
+    aria-label={openSetup === 'match' ? 'Hide match setup form' : 'Open match setup form'}
+  >+ New match</button>
+  <button
+    class="setup-btn"
+    on:click={() => toggleSetup('tournament')}
+    aria-expanded={openSetup === 'tournament'}
+    aria-controls={openSetup === 'tournament' ? 'showcase-tournament' : undefined}
+  >{tournamentLabel}</button>
+  {#if collapsed && openSetup !== 'match'}
     <div class="speed-controls compact" role="group" aria-label="Playback speed">
-      {#each ['slow', 'normal', 'fast'] as s}
+      {#each speeds as s}
         <button
-          class:active={runningMatch?.speed === s}
           aria-pressed={runningMatch?.speed === s}
-          disabled={archived || !runningMatch || !$sidecarAlive || $connectionState !== 'connected' || !!$showcaseCommandPending}
+          disabled={archived || !runningMatch || !$sidecarAlive || !connected || !!$showcaseCommandPending}
           on:click={() => changeSpeed(s)}
-          title={SPEED_HINTS[s]}
+          title={`${showcaseSpeedDelays[s]} s delay per move · changes apply within 5 moves`}
         >{s}</button>
       {/each}
     </div>
-  </div>
-{:else}
+  {/if}
+</div>
+
+{#if openSetup === 'match'}
   <div class="match-controls" role="group" aria-label="Match setup">
-    {#if collapsed}
-      <button
-        class="collapse-btn"
-        on:click={toggleExpanded}
-        aria-label="Hide match setup form"
-        title="Hide setup"
-      >×</button>
-    {/if}
     <div class="entry-selectors">
       <select bind:value={selectedEntry1} aria-label="Black player">
         <option value="">Select black…</option>
@@ -112,12 +110,11 @@
     </div>
     <div class="speed-controls" role="group" aria-label="New match speed">
       <span class="label">New match speed:</span>
-      {#each ['slow', 'normal', 'fast'] as s}
+      {#each speeds as s}
         <button
-          class:active={$showcaseSpeed === s}
           aria-pressed={$showcaseSpeed === s}
           on:click={() => showcaseSpeed.set(s)}
-          title={SPEED_HINTS[s]}
+          title={`${showcaseSpeedDelays[s]} s delay per move`}
         >{s}</button>
       {/each}
     </div>
@@ -149,7 +146,7 @@
 <style>
   .command-feedback { padding: 8px 12px; font-size: 13px; color: var(--text-secondary); }
   .command-feedback.error { color: var(--danger); }
-  .collapsed-row {
+  .setup-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -158,7 +155,7 @@
     border-bottom: 1px solid var(--border);
   }
 
-  .new-match-btn {
+  .setup-btn {
     padding: 6px 14px;
     min-height: 44px;
     font-size: 13px;
@@ -169,8 +166,9 @@
     color: var(--accent-teal);
     cursor: pointer;
   }
-  .new-match-btn:hover { background: var(--badge-bg-teal); }
-  .new-match-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+  .setup-btn:hover { background: var(--badge-bg-teal); }
+  .setup-btn[aria-expanded='true'] { background: var(--bg-selected); }
+  .setup-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
   .match-controls {
     display: flex;
@@ -180,21 +178,6 @@
     padding: 12px;
     border-bottom: 1px solid var(--border);
   }
-
-  .collapse-btn {
-    background: transparent;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text-muted);
-    cursor: pointer;
-    font-size: 16px;
-    line-height: 1;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0;
-  }
-  .collapse-btn:hover { color: var(--text-primary); border-color: var(--text-secondary); }
-  .collapse-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
   .entry-selectors { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; flex-wrap: wrap; }
   .vs { font-weight: 600; color: var(--text-muted); font-size: 13px; }
@@ -211,7 +194,7 @@
   }
   select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-  .speed-controls { display: flex; align-items: center; gap: 4px; }
+  .speed-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .speed-controls .label { font-size: 12px; color: var(--text-secondary); }
 
   .speed-controls button {
