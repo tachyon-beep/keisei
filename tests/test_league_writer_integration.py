@@ -106,6 +106,19 @@ def test_ten_workers_rate_the_same_entries_while_trainer_advances(db: Path, tmp_
         assert conn.execute("SELECT COUNT(*) FROM elo_history WHERE epoch=11").fetchone()[0] == 2
 
 
+def test_replayed_epoch_replaces_only_its_stale_summary(db: Path, tmp_path: Path) -> None:
+    path = str(db)
+    _seed_db(path, str(tmp_path / "league"), n_entries=0)
+    with writer_session(path):
+        write_epoch_summary(path, {"epoch": 10, "step": 110}, 11, 110)
+        write_epoch_summary(path, {"epoch": 11, "step": 120}, 12, 120)
+        cursor = read_metrics_since(path, 0)[-1]["id"]
+        update_training_progress(path, 11, 110)
+        write_epoch_summary(path, {"epoch": 11, "step": 121}, 12, 121)
+    assert [row["step"] for row in read_metrics_since(path, 0)] == [110, 121]
+    assert [row["step"] for row in read_metrics_since(path, cursor)] == [121]
+
+
 def test_rejected_epoch_rolls_back_metrics_and_keeps_writer_usable(db: Path, tmp_path: Path) -> None:
     path = str(db)
     _seed_db(path, str(tmp_path / "league"), n_entries=0)

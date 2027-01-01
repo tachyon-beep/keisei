@@ -210,6 +210,33 @@ def test_failed_save_keeps_last_valid_checkpoint_pointer(config: AppConfig):
     assert previous_path.exists()
 
 
+@pytest.mark.parametrize("completed", [799, 800, 825])
+def test_absolute_lr_step_survives_resume(config: AppConfig, completed: int):
+    params = dict(config.training.algorithm_params, learning_rate=0.0001)
+    params.pop("lr_schedule")
+    baseline = dataclasses.replace(config, training=dataclasses.replace(config.training, algorithm_params=params))
+    _save_legacy_checkpoint(_loop(baseline), epoch=completed)
+    trial = dataclasses.replace(baseline, training=dataclasses.replace(
+        baseline.training, algorithm_params={
+            **params, "lr_schedule": {"type": "step", "after_epochs": 800, "learning_rate": 0.00005},
+        },
+    ))
+    loop = _loop(trial)
+    loop.run(num_epochs=1, steps_per_epoch=2)
+    first = 0.0001 if completed < 800 else 0.00005
+    assert loop.ppo.optimizer.param_groups[0]["lr"] == pytest.approx(first)
+    restored = _loop(trial)
+    restored.run(num_epochs=1, steps_per_epoch=2)
+    assert restored.ppo.optimizer.param_groups[0]["lr"] == pytest.approx(0.00005)
+
+
+@pytest.mark.parametrize("after,rate", [(-1, 0.00005), (0.5, 0.00005), (1, float("nan")), (1, 0.0)])
+def test_reject_invalid_lr_step(config: AppConfig, after, rate):
+    params = {**config.training.algorithm_params, "lr_schedule": {"type": "step", "after_epochs": after, "learning_rate": rate}}
+    with pytest.raises(ValueError, match="lr_schedule"):
+        _loop(dataclasses.replace(config, training=dataclasses.replace(config.training, algorithm_params=params)))
+
+
 def test_first_resumed_epoch_preserves_scheduler_history(config: AppConfig):
     loop = _loop(config)
     assert loop.lr_scheduler is not None

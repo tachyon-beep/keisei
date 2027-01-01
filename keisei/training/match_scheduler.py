@@ -123,16 +123,25 @@ class MatchScheduler:
         return self._priority_scorer
 
     def record_learner_result(self, opponent_role: Role, won: bool) -> None:
-        """Record a learner win/loss for challenge threshold tracking."""
+        """Record a terminal result. Draws are non-wins; timeouts are not results."""
         if opponent_role in self._tier_outcomes:
             self._tier_outcomes[opponent_role].append(won)
 
     def tier_win_rate(self, role: Role) -> float | None:
         """Rolling win rate against a tier, or None if insufficient data."""
         outcomes = self._tier_outcomes.get(role)
-        if not outcomes or len(outcomes) < 10:
+        if not outcomes or len(outcomes) < min(10, self.config.challenge_window):
             return None
         return sum(outcomes) / len(outcomes)
+
+    def challenge_history(self) -> dict[str, list[bool]]:
+        """Only plain types belong in a weights-only checkpoint."""
+        return {role.value: list(results) for role, results in self._tier_outcomes.items()}
+
+    def restore_challenge_history(self, history: dict[str, list[bool]]) -> None:
+        for role, outcomes in self._tier_outcomes.items():
+            outcomes.clear()
+            outcomes.extend(history.get(role.value, ()))
 
     def sample_for_learner(
         self, entries_by_role: dict[Role, list[OpponentEntry]],

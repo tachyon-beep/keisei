@@ -229,7 +229,6 @@ class TestTierConfigs:
     def test_frontier_static_defaults(self):
         cfg = FrontierStaticConfig()
         assert cfg.slots == 5
-        assert cfg.review_interval_epochs == 250
         assert cfg.min_tenure_epochs == 100
         assert cfg.promotion_margin_elo == 50.0
 

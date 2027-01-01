@@ -662,6 +662,79 @@ class TestRecentFixedToDynamicPromote:
 class TestDynamicToFrontierViaEpochEnd:
     """Dynamic -> Frontier Static clone via on_epoch_end."""
 
+    def test_sustained_leader_promotes_after_one_default_streak(self, pool_setup):
+        pool, store, _ = pool_setup
+        model = torch.nn.Linear(1, 1)
+        anchor = store.add_entry(model, "resnet", {}, epoch=1, role=Role.FRONTIER_STATIC)
+        leader = store.add_entry(model, "resnet", {}, epoch=1, role=Role.DYNAMIC)
+        store.record_result(
+            epoch=1, entry_a_id=leader.id, entry_b_id=anchor.id,
+            wins_a=pool.config.frontier.min_games_for_promotion, wins_b=0, draws=0,
+            match_type="tournament",
+        )
+        store.update_role_elo(leader.id, EloColumn.FRONTIER, 1200)
+        for epoch in range(1, pool.config.frontier.streak_epochs):
+            pool.on_epoch_end(epoch)
+        assert [e.id for e in pool.frontier_manager.get_active()] == [anchor.id]
+        pool.on_epoch_end(pool.config.frontier.streak_epochs)
+        assert {e.parent_entry_id for e in pool.frontier_manager.get_active()} == {None, leader.id}
+
+    @pytest.mark.parametrize("interruption", ["dropout", "gap"])
+    def test_missed_topk_between_reviews_restarts_streak(self, pool_setup, interruption):
+        _, store, _ = pool_setup
+        pool = TieredPool(store, LeagueConfig(frontier=FrontierStaticConfig(
+            topk=1, review_interval_epochs=4, streak_epochs=4, min_games_for_promotion=0,
+        )))
+        model = torch.nn.Linear(1, 1)
+        anchor = store.add_entry(model, "resnet", {}, epoch=1, role=Role.FRONTIER_STATIC)
+        leader = store.add_entry(model, "resnet", {}, epoch=1, role=Role.DYNAMIC)
+        store.add_entry(model, "resnet", {}, epoch=1, role=Role.DYNAMIC)
+        store.update_role_elo(leader.id, EloColumn.FRONTIER, 1200)
+
+        pool.on_epoch_end(1)
+        if interruption == "dropout":
+            store.update_role_elo(leader.id, EloColumn.FRONTIER, 900)
+            pool.on_epoch_end(2)
+            store.update_role_elo(leader.id, EloColumn.FRONTIER, 1200)
+        for epoch in range(3, 8):
+            pool.on_epoch_end(epoch)
+        assert pool.frontier_manager.get_active() == [anchor]
+        pool.on_epoch_end(8)
+        assert {e.parent_entry_id for e in pool.frontier_manager.get_active()} == {None, leader.id}
+
+    @pytest.mark.parametrize("recent_count", [0, 1, 2])
+    def test_frontier_growth_reclaims_only_safe_capacity(self, pool_setup, recent_count):
+        _, store, _ = pool_setup
+        # Two Recent Fixed entries occupy the derived pool's spare Frontier
+        # seat. Smaller explicit caps must not evict the last learner snapshot.
+        config = LeagueConfig(
+            max_active_entries=None if recent_count == 2 else 2 + recent_count,
+            frontier=FrontierStaticConfig(
+                slots=2, review_interval_epochs=1, streak_epochs=1, min_games_for_promotion=0,
+            ),
+            recent=RecentFixedConfig(slots=1),
+            dynamic=DynamicConfig(slots=1),
+        )
+        pool = TieredPool(store, config)
+        model = torch.nn.Linear(1, 1)
+        anchor = store.add_entry(model, "resnet", {}, epoch=1, role=Role.FRONTIER_STATIC)
+        leader = store.add_entry(model, "resnet", {}, epoch=1, role=Role.DYNAMIC)
+        store.update_role_elo(leader.id, EloColumn.FRONTIER, 1200)
+        recent = [
+            store.add_entry(model, "resnet", {}, epoch=i + 1, role=Role.RECENT_FIXED)
+            for i in range(recent_count)
+        ]
+
+        pool.on_epoch_end(3)
+        assert len(pool.list_all_active()) == 2 + recent_count
+        frontier = pool.frontier_manager.get_active()
+        if recent_count == 2:
+            assert {e.parent_entry_id for e in frontier} == {None, leader.id}
+            assert store.list_by_role(Role.RECENT_FIXED) == [recent[-1]]
+        else:
+            assert frontier == [anchor]
+            assert store.list_by_role(Role.RECENT_FIXED) == recent
+
     def test_frontier_promotion_via_on_epoch_end(self, tmp_path):
         """Set up a Dynamic entry meeting all FrontierPromoter criteria.
 
@@ -712,22 +785,12 @@ class TestDynamicToFrontierViaEpochEnd:
         )
         # dyn now has 4 games_played
 
-        # Build up the streak by calling evaluate() at each epoch in the streak window.
-        # The FrontierPromoter is inside pool.frontier_manager._promoter.
-        promoter = pool.frontier_manager._promoter
-        assert promoter is not None
-
-        # Seed the streak: call evaluate at epoch 0 so the candidate enters top-K
-        dynamic_entries = store.list_by_role(Role.DYNAMIC)
-        frontier_entries = store.list_by_role(Role.FRONTIER_STATIC)
-        for ep in range(0, streak_required):
-            promoter.evaluate(dynamic_entries, frontier_entries, ep)
-
-        # Now at epoch = streak_required, the streak should be long enough.
-        # Trigger on_epoch_end at a review_interval multiple >= streak_required
-        review_epoch = review_interval  # = 10, which is >= streak_required=5
+        # The pool observes every completed epoch but only promotes on review.
+        for ep in range(1, review_interval):
+            pool.on_epoch_end(ep)
         frontier_before = len(store.list_by_role(Role.FRONTIER_STATIC))
-        pool.on_epoch_end(review_epoch)
+        assert frontier_before == 1
+        pool.on_epoch_end(review_interval)
         frontier_after = store.list_by_role(Role.FRONTIER_STATIC)
 
         assert len(frontier_after) == frontier_before + 1
@@ -821,9 +884,7 @@ class TestProtectedCandidateIds:
     """Protected candidates survive eviction per section 7.2."""
 
     def test_protected_candidate_survives_eviction(self, tmp_path):
-        """The lowest-Elo Dynamic entry tracked in FrontierPromoter._topk_streaks
-        should be protected from eviction; the next-lowest is evicted instead.
-        """
+        """A Frontier leader survives eviction despite having the lowest Dynamic Elo."""
         db_path = str(tmp_path / "protect.db")
         init_db(db_path)
         league_dir = tmp_path / "league"
@@ -844,7 +905,7 @@ class TestProtectedCandidateIds:
                 min_games_before_eviction=2,
                 protection_matches=0,
             ),
-            frontier=FrontierStaticConfig(slots=5),
+            frontier=FrontierStaticConfig(slots=5, topk=1),
         )
         pool = TieredPool(store, config)
         model = torch.nn.Linear(10, 10)
@@ -869,11 +930,8 @@ class TestProtectedCandidateIds:
         lowest_dyn = dyn_entries[0]   # elo_dynamic = 900
         second_lowest = dyn_entries[1]  # elo_dynamic = 910
 
-        # Put the lowest-Elo Dynamic entry into FrontierPromoter's top-K streaks
-        # so it becomes a protected candidate
-        promoter = pool.frontier_manager._promoter
-        assert promoter is not None
-        promoter._topk_streaks[lowest_dyn.id] = 0  # epoch when first seen
+        store.update_role_elo(lowest_dyn.id, EloColumn.FRONTIER, 1200)
+        pool.on_epoch_end(1)
 
         # Fill RF and qualify oldest for promotion
         rf_entries = []

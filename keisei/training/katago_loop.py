@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -459,6 +460,46 @@ def create_lr_scheduler(
         raise ValueError(f"Unknown schedule type '{schedule_type}'")
 
 
+class _LearnerMatchups:
+    """Attribute completed games to tiers, not to the last model in a rollout."""
+
+    def __init__(self, num_envs: int, scheduler: MatchScheduler) -> None:
+        self.scheduler = scheduler
+        self.roles: list[Role | None] = [None] * num_envs
+        self.counts: dict[Role, list[int]] = {}
+
+    def assign(self, lane: int, entry: OpponentEntry, learner_id: int | None) -> None:
+        # A bounded resident cohort can change while a game is in progress.
+        # Never credit a mixed-tier game or bootstrap self-play to a single tier.
+        previous = self.roles[lane]
+        if entry.id == learner_id or (previous is not None and previous != entry.role):
+            self.roles[lane] = Role.UNASSIGNED
+        else:
+            self.roles[lane] = entry.role
+
+    def finish(self, lane: int, terminal: bool, reward: float) -> None:
+        role = self.roles[lane]
+        assert role is not None
+        self.roles[lane] = None
+        if role not in self.counts:
+            self.counts[role] = [0, 0, 0, 0]
+        if not terminal:
+            self.counts[role][3] += 1
+            return
+        self.counts[role][0 if reward > 0 else 1 if reward < 0 else 2] += 1
+        if role != Role.UNASSIGNED:
+            self.scheduler.record_learner_result(role, won=reward > 0)
+
+    def log_epoch(self, epoch: int) -> None:
+        for role, counts in self.counts.items():
+            logger.info(
+                "Epoch %d learner vs %s: W/L/D/cap=%d/%d/%d/%d rolling_win_rate=%s",
+                epoch, role.value if role != Role.UNASSIGNED else "mixed/self", *counts,
+                self.scheduler.tier_win_rate(role),
+            )
+        self.counts.clear()
+
+
 class KataGoTrainingLoop:
     def __init__(
         self, config: AppConfig, vecenv: Any = None,
@@ -572,9 +613,21 @@ class KataGoTrainingLoop:
             score_blend_alpha=ppo_params.score_blend_alpha,
         )
 
-        # LR scheduler (optional — only if lr_schedule config is present)
-        if lr_config:
-            self.lr_scheduler: torch.optim.lr_scheduler.ReduceLROnPlateau | None = (
+        # An absolute step is indexed by completed epochs, even when enabled
+        # for the first time on a resumed optimizer. No scheduler state to age.
+        self.lr_step: tuple[int, float] | None = None
+        self.lr_scheduler: torch.optim.lr_scheduler.ReduceLROnPlateau | None = None
+        if lr_config.get("type") == "step":
+            after, rate = lr_config.get("after_epochs"), lr_config.get("learning_rate")
+            if set(lr_config) != {"type", "after_epochs", "learning_rate"}:
+                raise ValueError("step lr_schedule requires only type, after_epochs and learning_rate")
+            if type(after) is not int or after < 0:
+                raise ValueError("lr_schedule.after_epochs must be a nonnegative integer")
+            if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0:
+                raise ValueError("lr_schedule.learning_rate must be finite and positive")
+            self.lr_step = (after, float(rate))
+        elif lr_config:
+            self.lr_scheduler = (
                 create_lr_scheduler(
                     self.ppo.optimizer,
                     schedule_type=lr_config.get("type", "plateau"),
@@ -583,8 +636,6 @@ class KataGoTrainingLoop:
                     min_lr=lr_config.get("min_lr", 1e-5),
                 )
             )
-        else:
-            self.lr_scheduler = None
 
         if vecenv is not None:
             self.vecenv = vecenv
@@ -640,18 +691,17 @@ class KataGoTrainingLoop:
         self._tournament: LeagueTournament | None = None
         self._dispatcher: TournamentDispatcher | None = None
 
-        # Per-env opponent state (Change 3) — populated at epoch start when
-        # per-env opponents are enabled.  The re-sample path (which reads
-        # _loaded_by_role) is gated by _opponent_results being non-None, so an
-        # empty _loaded_by_role from __init__ can never reach sample_for_learner.
+        # Keep model residency bounded even for games spanning multiple rollouts.
         self._opponent_models: dict[int, torch.nn.Module] | None = None
         self._opponent_pool_fingerprint: frozenset[tuple[int, str, str | None]] = frozenset()
         self._opponent_device_map: dict[int, torch.device | None] = {}
         self._env_opponent_ids: np.ndarray | None = None
-        self._cached_entries: list[OpponentEntry] = []
-        self._cached_entries_by_id: dict[int, OpponentEntry] = {}
         self._loaded_by_role: dict[Role, list[OpponentEntry]] = {}
-        self._opponent_results: dict[int, list[int]] | None = None
+        if config.league is not None:
+            weights = build_match_class_weights(config.league.scheduler)
+            self.scheduler = MatchScheduler(
+                config.league.scheduler, priority_scorer=PriorityScorer(config.league.priority, match_class_weights=weights),
+            )
 
         tournament_mode = config.league.tournament_mode if config.league and config.league.tournament_enabled else None
         # Drain accepted writes before choosing a checkpoint, even when switching
@@ -669,15 +719,9 @@ class KataGoTrainingLoop:
         if config.league is not None:
             league_dir = str(Path(config.training.checkpoint_dir) / "league")
             self.store = OpponentStore(self.db_path, league_dir)
-            self.tiered_pool = TieredPool(self.store, config.league, learner_lr=self.ppo.params.learning_rate)
-            scheduler_config = config.league.scheduler
-            # Build config-driven weights dict for both scheduler and scorer.
-            match_weights = build_match_class_weights(scheduler_config)
-            priority_scorer = PriorityScorer(
-                config.league.priority, match_class_weights=match_weights,
-            )
-            self.scheduler = MatchScheduler(
-                scheduler_config, priority_scorer=priority_scorer,
+            assert self.scheduler is not None
+            self.tiered_pool = TieredPool(
+                self.store, config.league, learner_lr=self.ppo.params.learning_rate, scheduler=self.scheduler,
             )
             # Assign roles to any UNASSIGNED entries from a previous run.
             # Idempotent: no-op if already bootstrapped or no UNASSIGNED entries.
@@ -745,7 +789,7 @@ class KataGoTrainingLoop:
                         store=self.store,
                         scheduler=self.scheduler,
                         games_per_match=config.league.tournament_games_per_match,
-                        priority_scorer=priority_scorer,
+                        priority_scorer=self.scheduler.priority_scorer,
                         gauntlet_config=config.league.gauntlet,
                         historical_library=self.tiered_pool.historical_library,
                     )
@@ -814,6 +858,8 @@ class KataGoTrainingLoop:
                 self.global_step = meta["step"]
                 training_state = meta.get("training_state", {})
                 self._learner_entry_id = training_state.get("learner_entry_id", learner_entry_id)
+                if self.scheduler is not None:
+                    self.scheduler.restore_challenge_history(training_state.get("challenge_history", {}))
                 # The restored epoch indexes the run-wide schedule. Legacy
                 # warmup_epochs was a seat-relative deadline, not a duration.
             if self.dist_ctx.is_main:
@@ -926,6 +972,7 @@ class KataGoTrainingLoop:
         # assigns a color for the next game.
         game_learner_sides: np.ndarray | None = None
         game_learner_sides_t: torch.Tensor | None = None
+        matchups = _LearnerMatchups(self.num_envs, self.scheduler) if self.scheduler is not None else None
 
         start_epoch = self.epoch
         for epoch_i in range(start_epoch, start_epoch + num_epochs):
@@ -935,9 +982,7 @@ class KataGoTrainingLoop:
             if self.scheduler is not None:
                 # tiered_pool is co-initialized with scheduler in __init__
                 assert self.tiered_pool is not None
-                self._current_opponent_entry = self.scheduler.sample_for_learner(
-                    self._entries_excluding_learner(self.tiered_pool.entries_by_role())
-                )
+                full_by_role = self._entries_excluding_learner(self.tiered_pool.entries_by_role())
                 opp_device_cfg = (
                     self.config.league.opponent_device
                     if self.config.league and self.config.league.opponent_device
@@ -961,35 +1006,11 @@ class KataGoTrainingLoop:
                         opp_device_cfg = None
                 opp_device = opp_device_cfg or str(self.device)
 
-                # Cache entries once — reused for sampling AND opponent loading
-                assert self.store is not None
-                self._cached_entries = self.store.list_entries()
-                self._cached_entries_by_id = {e.id: e for e in self._cached_entries}
-
-                use_per_env_opps = (
-                    self.config.league is not None
-                    and self.config.league.per_env_opponents
-                    and len(self._cached_entries) > 0
-                )
-
+                assert self.store is not None and self.config.league is not None
+                use_per_env_opps = self.config.league.per_env_opponents
                 sampled_entries: list[OpponentEntry] = []
 
                 if use_per_env_opps:
-                    assert self.config.league is not None
-                    # Build the full-pool role view (excluding the learner).
-                    full_by_role: dict[Role, list[OpponentEntry]] = {
-                        role: [] for role in (Role.FRONTIER_STATIC, Role.RECENT_FIXED, Role.DYNAMIC)
-                    }
-                    for e in self._cached_entries:
-                        if e.role in full_by_role and e.id != self._learner_entry_id:
-                            full_by_role[e.role].append(e)
-                    # Fresh-bootstrap fallback: include learner entries when every
-                    # non-learner role is empty, so sampling doesn't crash.
-                    if not any(full_by_role.values()):
-                        for e in self._cached_entries:
-                            if e.role in full_by_role:
-                                full_by_role[e.role].append(e)
-
                     # Sample K distinct opponents via role-weighted sampling
                     # without replacement. Decouples training's per-step rollout
                     # cost from pool size: regardless of how many entries the
@@ -1086,7 +1107,7 @@ class KataGoTrainingLoop:
                         logger.info(
                             "Opponent cohort changed: %d resident models "
                             "(K=%d sampled from pool=%d)",
-                            len(self._opponent_models), k, len(self._cached_entries),
+                            len(self._opponent_models), k, sum(map(len, full_by_role.values())),
                         )
                         sampled_entries = loaded_entries
                     else:
@@ -1118,43 +1139,28 @@ class KataGoTrainingLoop:
                         role: [] for role in (Role.FRONTIER_STATIC, Role.RECENT_FIXED, Role.DYNAMIC)
                     }
                     for e in sampled_entries:
-                        if e.role in self._loaded_by_role and e.id != self._learner_entry_id:
-                            self._loaded_by_role[e.role].append(e)
-                    # Fresh-bootstrap fallback (same intent as full-pool build above).
-                    if not any(self._loaded_by_role.values()):
-                        for e in sampled_entries:
-                            if e.role in self._loaded_by_role:
-                                self._loaded_by_role[e.role].append(e)
+                        self._loaded_by_role[e.role].append(e)
 
-                    self._env_opponent_ids = np.zeros(self.num_envs, dtype=np.int64)
-                    for env_i in range(self.num_envs):
-                        entry = self.scheduler.sample_for_learner(self._loaded_by_role)
-                        self._env_opponent_ids[env_i] = entry.id
-
-                    # Per-opponent W/L/D tracking over the K cohort only.
-                    # Entries outside the cohort don't play this epoch, so
-                    # they correctly accrue no Elo update from it.
-                    self._opponent_results = {
-                        e.id: [0, 0, 0] for e in sampled_entries
-                        if e.role != Role.UNASSIGNED
-                    }
-
-                    # Pin _current_opponent / _current_opponent_entry to a
-                    # cohort member so fallback paths (PendingTransitions,
-                    # sign_correct_bootstrap, snapshot opponent_id telemetry)
-                    # reference a resident model. The earlier full-pool sample
-                    # at the top of this scheduler block may have picked an
-                    # entry that isn't in the sampled K.
+                    self._env_opponent_ids = np.empty(self.num_envs, dtype=np.int64)
                     self._current_opponent_entry = sampled_entries[0]
                     self._current_opponent = self._opponent_models[sampled_entries[0].id]
                 else:
                     self._opponent_models = None
+                    self._opponent_pool_fingerprint = frozenset()
                     self._env_opponent_ids = None
-                    self._opponent_results = None
                     self._loaded_by_role = {}
+                    self._current_opponent_entry = self.scheduler.sample_for_learner(full_by_role)
                     self._current_opponent = self.store.load_opponent(
                         self._current_opponent_entry, device=opp_device,
                     )
+
+                assert matchups is not None
+                for env_i in range(self.num_envs):
+                    entry = self._current_opponent_entry
+                    if self._env_opponent_ids is not None:
+                        entry = self.scheduler.sample_for_learner(self._loaded_by_role)
+                        self._env_opponent_ids[env_i] = entry.id
+                    matchups.assign(env_i, entry, self._learner_entry_id)
 
             if (self._current_opponent is not None
                     and epoch_i == start_epoch
@@ -1450,66 +1456,36 @@ class KataGoTrainingLoop:
 
                     # --- Dones processing order (Changes 2+3) ---
                     # 1. Finalize pending transitions (above — existing protocol)
-                    # 2. Per-opponent Elo result tracking + re-sample opponent
+                    # 2. Report learner outcomes to the curriculum, then re-sample
                     # 3. Re-randomize learner color
                     # Steps 2-3 set up state for the NEXT game. Step 1 consumes
                     # state from the COMPLETED game. Do not reorder.
 
-                    # Compute done mask once for both Changes 2+3 blocks below.
-                    # Avoids redundant dones.bool() / .cpu().numpy() GPU syncs.
-                    done_bool = dones.bool()
-                    any_done = done_bool.any()
-                    done_np: np.ndarray | None = None
-                    done_idx_np: np.ndarray | None = None
-                    if any_done:
-                        done_np = done_bool.cpu().numpy()
-                        done_idx_np = np.flatnonzero(done_np)
+                    terminal_np = np.asarray(step_result.terminated, dtype=bool)
+                    done_idx_np = np.flatnonzero(terminal_np | np.asarray(step_result.truncated, dtype=bool))
+                    if done_idx_np.size:
+                        assert matchups is not None and self.scheduler is not None
+                        assert self._current_opponent_entry is not None
+                        done_rewards = learner_rewards[dones.bool()].cpu().tolist()
+                        for lane, reward in zip(done_idx_np.tolist(), done_rewards, strict=True):
+                            matchups.finish(lane, bool(terminal_np[lane]), reward)
+                            # The extra masked step only closes pending responses.
+                            # A reset on the last regular step cannot play again
+                            # until the next cohort has been sampled.
+                            if step_i + 1 < steps_per_epoch:
+                                entry = self._current_opponent_entry
+                                if self._env_opponent_ids is not None:
+                                    entry = self.scheduler.sample_for_learner(self._loaded_by_role)
+                                    self._env_opponent_ids[lane] = entry.id
+                                matchups.assign(lane, entry, self._learner_entry_id)
 
-                    # Per-env opponent: track results and re-sample on done (Change 3).
-                    if (self._opponent_results is not None
-                            and self._env_opponent_ids is not None
-                            and any_done):
-                        assert done_np is not None and done_idx_np is not None
-
-                        # Batch-extract rewards to avoid per-env GPU syncs.
-                        # One .cpu() call instead of N .item() calls.
-                        done_rewards_np = learner_rewards[done_bool].cpu().numpy()
-                        done_terminal_np = terminated.bool().cpu().numpy()[done_idx_np]
-                        done_opp_ids = self._env_opponent_ids[done_idx_np]
-
-                        for i, env_i in enumerate(done_idx_np):
-                            opp_id = int(done_opp_ids[i])
-                            if opp_id not in self._opponent_results:
-                                continue
-                            if done_terminal_np[i]:
-                                lr = done_rewards_np[i]
-                                if lr > 0:
-                                    self._opponent_results[opp_id][0] += 1  # win
-                                elif lr < 0:
-                                    self._opponent_results[opp_id][1] += 1  # loss
-                                else:
-                                    self._opponent_results[opp_id][2] += 1  # draw
-
-                            # Re-sample for ALL done envs (terminal AND truncated) — the
-                            # Elo tracking above is terminal-only, but re-sampling must
-                            # happen for any completed episode so the next game gets a
-                            # fresh opponent.  Uses loaded-only entries to avoid sampling
-                            # models that failed to load.
-                            assert self.scheduler is not None
-                            new_entry = self.scheduler.sample_for_learner(self._loaded_by_role)
-                            self._env_opponent_ids[env_i] = new_entry.id
-
-                    # Re-randomize learner color for completed games (Change 2).
-                    # This sets up state for the NEXT game — must happen AFTER
-                    # pending transition finalization and Elo attribution.
-                    if use_color_rand and any_done:
-                        assert done_np is not None and done_idx_np is not None
+                    if use_color_rand and done_idx_np.size:
                         assert learner_side_t is not None  # set when use_color_rand
                         assert isinstance(learner_side, np.ndarray)  # ndarray when use_color_rand
                         new_sides = np.random.randint(
-                            0, 2, size=int(done_np.sum()), dtype=np.uint8,
+                            0, 2, size=done_idx_np.size, dtype=np.uint8,
                         )
-                        learner_side[done_np] = new_sides
+                        learner_side[done_idx_np] = new_sides
                         done_indices_t = torch.from_numpy(
                             done_idx_np.astype(np.int64),
                         ).to(self.device)
@@ -1673,9 +1649,21 @@ class KataGoTrainingLoop:
                 epoch_i, terminated_count, truncated_count,
             )
 
+            if matchups is not None:
+                matchups.log_epoch(epoch_i)
+
+            if self.lr_step is not None:
+                after, target = self.lr_step
+                rate = target if epoch_i >= after else self.ppo.params.learning_rate
+                for group in self.ppo.optimizer.param_groups:
+                    group["lr"] = rate
+
             # Set epoch-dependent entropy coefficient
             self.ppo.current_entropy_coeff = self.ppo.get_entropy_coeff(epoch_i)
-            logger.info("Epoch %d: entropy_coeff=%.4f", epoch_i, self.ppo.current_entropy_coeff)
+            logger.info(
+                "Epoch %d: entropy_coeff=%.4f lr=%.8g",
+                epoch_i, self.ppo.current_entropy_coeff, self.ppo.optimizer.param_groups[0]["lr"],
+            )
             if epoch_i == 0 or epoch_i == self.ppo.warmup_epochs:
                 logger.info(
                     "Entropy coefficient: %.4f (warmup=%d, epoch=%d)",
@@ -1882,6 +1870,7 @@ class KataGoTrainingLoop:
                             world_size=self.dist_ctx.world_size,
                             training_state={
                                 "learner_entry_id": self._learner_entry_id,
+                                "challenge_history": self.scheduler.challenge_history() if self.scheduler is not None else {},
                             },
                         )
                         logger.info("Checkpoint saved: %s", ckpt_path)

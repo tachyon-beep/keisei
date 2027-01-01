@@ -14,7 +14,8 @@ import torch
 
 from keisei.config import AppConfig, DisplayConfig, LeagueConfig, ModelConfig, TrainingConfig
 from keisei.db import read_game_snapshots, read_training_state, write_game_snapshots
-from keisei.training.katago_loop import KataGoTrainingLoop
+from keisei.training.katago_loop import KataGoTrainingLoop, _LearnerMatchups
+from keisei.training.opponent_store import Role
 from tests.test_katago_loop import _make_mock_katago_vecenv
 
 pytestmark = pytest.mark.integration
@@ -982,62 +983,64 @@ class TestFairnessInteractions:
         assert new_entry is not None
         assert new_entry.elo_rating == 1000.0
 
-    def test_run_one_epoch_with_all_changes(self, fairness_config):
-        """Smoke test: training loop completes with all fairness changes active."""
-        mock_env = _make_mock_katago_vecenv(num_envs=4, alternate_players=True)
-        loop = KataGoTrainingLoop(fairness_config, vecenv=mock_env)
-        loop.run(num_epochs=1, steps_per_epoch=10)
-
-        # Behavioral assertions — not just "didn't crash"
-        assert loop.store is not None
-        entries = loop.store.list_entries()
-        assert len(entries) >= 1, "Pool should have at least the initial entry"
-
-        # Per-env opponents should have been active (config says True, pool is non-empty)
-        assert loop._opponent_results is not None, (
-            "_opponent_results should be populated when per_env_opponents=True"
+    @pytest.mark.parametrize("per_env", [False, True])
+    @pytest.mark.parametrize("winner", [0, 1])
+    def test_terminal_results_change_the_next_tier_mix(self, fairness_config, per_env, winner):
+        # Two successive moves end lanes 0,1 then 2,3. The second pair ends
+        # on an opponent move; raw rewards are always last-mover relative.
+        config = dataclasses.replace(
+            fairness_config,
+            league=dataclasses.replace(
+                fairness_config.league, per_env_opponents=per_env, color_randomization=False,
+                scheduler=dataclasses.replace(fairness_config.league.scheduler, challenge_window=2),
+            ),
+            training=dataclasses.replace(fairness_config.training, checkpoint_interval=1),
         )
-        assert isinstance(loop._opponent_results, dict)
-        # All opponent IDs in results should be valid pool entry IDs
-        entry_ids = {e.id for e in entries}
-        for opp_id in loop._opponent_results:
-            assert opp_id in entry_ids, f"opponent_results key {opp_id} not in pool"
+        env = _make_mock_katago_vecenv(num_envs=4)
+        step = env.step.side_effect
 
-    def test_per_opponent_elo_isolation(self, fairness_config):
-        """Per-opponent Elo attribution should not cross-contaminate between opponents."""
+        def endings(actions, active_mask=None):
+            result = step(actions, active_mask)
+            mover = 1 - int(result.current_players[2])
+            lanes = slice(0, 2) if mover == 0 else slice(2, 4)
+            result.terminated[lanes] = True
+            result.rewards[lanes] = 1 if mover == winner else -1
+            return result
 
-        mock_env = _make_mock_katago_vecenv(num_envs=4, alternate_players=True)
-        loop = KataGoTrainingLoop(fairness_config, vecenv=mock_env)
+        env.step.side_effect = endings
+        loop = KataGoTrainingLoop(config, vecenv=env)
+        loop.store.add_entry(loop._base_model, "se_resnet", config.model.params, 1, Role.DYNAMIC)
+        loop.run(num_epochs=1, steps_per_epoch=2)
+        resumed = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv(num_envs=4))
+        for trainer in (loop, resumed):
+            weights = trainer.scheduler.effective_ratios(trainer.tiered_pool.entries_by_role())
+            # Only non-self opponent was Dynamic. The Recent tier keeps its 0.20.
+            dynamic = 0.25 if winner == 0 else 0.50
+            assert weights[Role.DYNAMIC] == pytest.approx(dynamic / (dynamic + 0.20))
 
-        # Manually set up opponent results to simulate two opponents
-        # Opponent A: 5 wins, 0 losses → strong result
-        # Opponent B: 0 wins, 5 losses → weak result
-        if loop._opponent_results is None:
-            loop._opponent_results = {}
-
-        # Get the existing pool entries
-        assert loop.store is not None
-        entries = loop.store.list_entries()
-        if len(entries) < 2:
-            # Add a second entry so we have two opponents
-            loop.tiered_pool.snapshot_learner(
-                loop._base_model, "se_resnet",
-                dict(fairness_config.model.params), epoch=99,
-            )
-            entries = loop.store.list_entries()
-
-        opp_a_id = entries[0].id
-        opp_b_id = entries[1].id if len(entries) > 1 else entries[0].id
-        loop._opponent_results = {
-            opp_a_id: [5, 0, 0],  # 5 wins
-            opp_b_id: [0, 5, 0],  # 5 losses
-        }
-        loop._cached_entries_by_id = {e.id: e for e in entries}
-
-        # Check that the two opponents get different Elo updates
-        # (A should go down since learner won, B should go up since learner lost)
-        # The results dict should have different contents for each opponent
-        assert loop._opponent_results[opp_a_id] != loop._opponent_results.get(opp_b_id, None) or opp_a_id == opp_b_id
+    def test_mixed_tiers_and_timeouts_do_not_distort_challenge(self, fairness_config):
+        config = dataclasses.replace(
+            fairness_config, league=dataclasses.replace(
+                fairness_config.league, scheduler=dataclasses.replace(fairness_config.league.scheduler, challenge_window=2),
+            ),
+        )
+        loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv(num_envs=4))
+        recent = loop.store.list_entries()[0]
+        dynamic = dataclasses.replace(recent, id=recent.id + 1, role=Role.DYNAMIC)
+        games = _LearnerMatchups(2, loop.scheduler)
+        games.assign(0, recent, None)
+        games.assign(0, dynamic, None)
+        games.finish(0, True, 1.0)
+        games.assign(1, dynamic, None)
+        games.finish(1, False, 0.0)
+        games.assign(0, dynamic, None)
+        games.finish(0, True, 1.0)
+        assert loop.scheduler.tier_win_rate(Role.DYNAMIC) is None
+        games.assign(0, dynamic, None)
+        games.assign(0, dynamic, None)
+        games.finish(0, True, 0.0)
+        assert loop.scheduler.tier_win_rate(Role.DYNAMIC) == 0.5
+        assert loop.scheduler.tier_win_rate(Role.RECENT_FIXED) is None
 
 
 # ---------------------------------------------------------------------------

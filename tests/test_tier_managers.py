@@ -1,6 +1,7 @@
 """Tests for tier managers: Frontier, RecentFixed, Dynamic."""
 
-from unittest.mock import patch
+import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -444,8 +445,6 @@ class TestFrontierReview:
             )
 
         mgr = FrontierManager(store, config, promoter=promoter)
-        # Prime the promoter streak tracking so the candidate is seen at the epoch
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr.review(epoch=300)
 
@@ -511,7 +510,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
@@ -541,7 +539,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=600)
@@ -570,7 +567,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
@@ -609,7 +605,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
@@ -639,7 +634,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
@@ -667,7 +661,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         # Review at epoch 80 — all frontier entries have tenure < 100
@@ -703,12 +696,11 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id IN (?, ?)",
                 (c1.id, c2.id),
             )
-        promoter._topk_streaks[c1.id] = 0
-        promoter._topk_streaks[c2.id] = 0
 
         frontier_before = store.list_by_role(Role.FRONTIER_STATIC)
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
+        mgr.review(epoch=300)  # repeating an epoch cannot admit a second candidate
         frontier_after = store.list_by_role(Role.FRONTIER_STATIC)
 
         # Still 3 active Frontier entries (1 retired + 1 promoted = net 0)
@@ -739,7 +731,6 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
         mgr.review(epoch=300)
@@ -753,8 +744,41 @@ class TestFrontierReview:
         frontier_after = store.list_by_role(Role.FRONTIER_STATIC)
         assert len(frontier_after) == 4
 
+    def test_tenure_starts_at_promotion_and_active_parent_cannot_reclone(self, store):
+        config = _make_frontier_config(slots=1, min_tenure_epochs=10, min_games_for_promotion=0)
+        first = _add_entry(store, 1, role=Role.DYNAMIC, elo=1300)
+        second = _add_entry(store, 2, role=Role.DYNAMIC, elo=1200)
+        mgr = FrontierManager(store, config, promoter=FrontierPromoter(config))
+        mgr.review(100)
+        (seed,) = mgr.get_active()
+        assert seed.parent_entry_id == first.id
+        assert seed.created_epoch == 100
+        metadata = Path(seed.checkpoint_path).with_name("metadata.json")
+        assert json.loads(metadata.read_text())["created_epoch"] == 100
+        assert store.get_entry(first.id).created_epoch == 1
+
+        # Duplicate prevention and tenure must also survive a restart.
+        mgr = FrontierManager(store, config, promoter=FrontierPromoter(config))
+        mgr.review(109)
+        assert mgr.get_active() == [seed]
+        mgr.review(110)
+        (replacement,) = mgr.get_active()
+        assert replacement.parent_entry_id == second.id
+        assert store.get_entry(seed.id).status is EntryStatus.RETIRED
+
+    def test_repeat_winner_cannot_fill_empty_slots_with_clones(self, store):
+        config = _make_frontier_config(slots=3, min_games_for_promotion=0)
+        winner = _add_entry(store, 1, role=Role.DYNAMIC, elo=1300)
+        mgr = FrontierManager(store, config, promoter=FrontierPromoter(config))
+        mgr.review(10)
+        mgr.review(20)
+        mgr.review(30)
+        (seed,) = mgr.get_active()
+        assert seed.parent_entry_id == winner.id
+        assert seed.created_epoch == 10
+
     def test_frontier_review_promotion_is_atomic(self, store):
-        """Verify clone + retire both happen within the same outer transaction."""
+        """A failed checkpoint copy must roll back the benchmark retirement."""
         config = _make_frontier_config(slots=3, min_tenure_epochs=0)
         promoter = FrontierPromoter(config)
 
@@ -770,32 +794,13 @@ class TestFrontierReview:
                 "UPDATE league_entries SET games_played = 200 WHERE id = ?",
                 (candidate.id,),
             )
-        promoter._topk_streaks[candidate.id] = 0
 
         mgr = FrontierManager(store, config, promoter=promoter)
 
-        # Track which operations happen inside transaction contexts
-        ops_inside_txn = []
-        original_clone = store.clone_entry
-        original_retire = store.retire_entry
-
-        def tracking_clone(*args, **kwargs):
-            ops_inside_txn.append("clone")
-            return original_clone(*args, **kwargs)
-
-        def tracking_retire(*args, **kwargs):
-            ops_inside_txn.append("retire")
-            return original_retire(*args, **kwargs)
-
-        with patch.object(store, "clone_entry", side_effect=tracking_clone), \
-             patch.object(store, "retire_entry", side_effect=tracking_retire), \
-             patch.object(store, "transaction", wraps=store.transaction) as mock_txn:
+        Path(candidate.checkpoint_path).unlink()
+        with pytest.raises(FileNotFoundError):
             mgr.review(epoch=300)
-            # Both clone and retire should have been called
-            assert "clone" in ops_inside_txn
-            assert "retire" in ops_inside_txn
-            # The outer transaction wrapping both calls
-            assert mock_txn.call_count >= 1
+        assert mgr.get_active() == frontier_entries
 
 
 # ===========================================================================
@@ -995,7 +1000,7 @@ class TestFrontierStreakRejection:
                 (candidate.id,),
             )
 
-        # Do NOT pre-seed _topk_streaks — candidate has streak=0 at this epoch
+        # This is the candidate's first observed epoch.
         mgr = FrontierManager(store, config, promoter=promoter)
 
         frontier_before = {e.id for e in store.list_by_role(Role.FRONTIER_STATIC)}
@@ -1040,7 +1045,6 @@ class TestFrontierLineageOverlapRejection:
                 "UPDATE league_entries SET games_played = 200, lineage_group = ? WHERE id = ?",
                 (shared_lineage, candidate.id),
             )
-        promoter._topk_streaks[candidate.id] = 0  # streak satisfied
 
         mgr = FrontierManager(store, config, promoter=promoter)
 

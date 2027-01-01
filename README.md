@@ -284,6 +284,27 @@ its own model cache. Multiple workers require `tournament_mode = "sidecar"`,
 Other configs default to one worker. Keep `envs_per_match` at or below the
 number of games per pairing to avoid idle lanes.
 
+The learner halves a tier's sampling weight when its terminal win rate
+exceeds `[league.scheduler].challenge_threshold` (default 70%). The window
+holds the latest 100 results per tier by default and survives checkpoints.
+Draws count as non-wins. Truncations, mixed-tier games and bootstrap self-play
+do not count. Training logs report these outcomes separately from rated play.
+Frontier eligibility is checked every epoch; reviews default to every 10
+epochs. A restart begins a new consecutive top-three streak.
+
+For a late-stage learning-rate trial, use a **separate run directory** and
+the same starting checkpoint and training budget as the control. Under
+`[training.algorithm_params]`, set:
+
+```toml
+learning_rate = 0.0001
+lr_schedule = { type = "step", after_epochs = 800, learning_rate = 0.00005 }
+```
+
+The first 800 completed epochs use the base rate; the next update uses the
+lower rate, including when resuming beyond the boundary. This is an alternative
+to the plateau scheduler. Omit `lr_schedule` in the constant-rate control.
+
 Use **Watch match** for live exhibitions or a three-player round robin. Each
 player gets one game as Black and one as White. Exhibitions do not affect
 league ratings or training. The CPU showcase runner is separate from the
@@ -302,6 +323,23 @@ New checkpoints carry model dimensions. For older, non-default models, pass
 `--config-a` and/or `--config-b` with the corresponding training TOML. Use an
 even game count for equal turns as Black. Read the score and confidence interval
 alongside the truncation count: a move-limit stop is not a Shogi draw.
+
+To compare several generations against the same frozen reference, with
+both colors for each opening and separate 512- and 768-ply games:
+
+```bash
+uv run python -m keisei.training.paired_evaluation \
+  --candidate epoch_00499.pt --candidate epoch_00699.pt \
+  --candidate epoch_00799.pt --candidate epoch_00999.pt \
+  --reference epoch_00399.pt --openings 100 --seed 41 > paired.json
+```
+
+Checkpoint filenames are zero-based. Add `--config training.toml` for legacy
+weights. The first candidate is the comparison baseline. Interpret paired
+differences by opening, not as independent games or independent training
+runs. The engine scales its move-count feature by the cap, so trajectories
+can diverge before ply 512. Use the **long games still live at 512** to see
+how often extra play converts a material lead or resolves an unfinished game.
 
 League seat changes keep the learner's Adam state and entropy schedule. Both
 in-process and sidecar tournaments start pairings from fresh positions. The

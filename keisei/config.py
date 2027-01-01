@@ -45,7 +45,7 @@ class ModelConfig:
 @dataclass(frozen=True)
 class FrontierStaticConfig:
     slots: int = 5
-    review_interval_epochs: int = 250
+    review_interval_epochs: int = 10
     min_tenure_epochs: int = 100
     promotion_margin_elo: float = 50.0
     min_games_for_promotion: int = 64
@@ -249,6 +249,10 @@ class MatchSchedulerConfig:
                 f"Only 'role_weighted_sparse_h2h' pairing_policy is supported, "
                 f"got {self.pairing_policy!r}"
             )
+        if not 0 <= self.challenge_threshold <= 1:
+            raise ValueError("challenge_threshold must be between 0 and 1")
+        if type(self.challenge_window) is not int or self.challenge_window < 1:
+            raise ValueError("challenge_window must be a positive integer")
         if not (0.0 <= self.min_coverage_ratio <= 1.0):
             raise ValueError(
                 f"min_coverage_ratio must be in [0.0, 1.0], got {self.min_coverage_ratio}"

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from keisei.config import FrontierStaticConfig
     from keisei.training.opponent_store import OpponentEntry
-
-logger = logging.getLogger(__name__)
 
 
 class FrontierPromoter:
@@ -20,10 +17,9 @@ class FrontierPromoter:
     2. Entry is in top-K by Elo among Dynamic entries
     3. Entry has held top-K position for >= streak_epochs consecutive epochs
     4. Entry Elo >= weakest Frontier Elo + promotion_margin_elo
-    5. Lineage overlap with existing Frontier entries < max_lineage_overlap
+    5. No active Frontier clone of the candidate; lineage overlap below the cap.
 
-    Special case: if Frontier tier is empty, only criterion 1 (min_games) is
-    required — criteria 2-5 are bypassed to seed the tier with a calibrated entry.
+    An empty Frontier is seeded with the best calibrated entry.
 
     Streak tracking is IN-MEMORY ONLY — intentionally lost on restart
     (conservative: delays promotion slightly after restart).
@@ -31,9 +27,27 @@ class FrontierPromoter:
 
     def __init__(self, config: FrontierStaticConfig) -> None:
         self.config = config
-        # Maps entry_id -> epoch when entry first entered top-K.  Streak length
-        # is computed as (current_epoch - first_seen_epoch), NOT stored directly.
-        self._topk_streaks: dict[int, int] = {}
+        self._last_epoch: int | None = None
+        self._topk_streaks: dict[int, int] = {}  # entry ID -> first consecutive epoch
+
+    @property
+    def topk_ids(self) -> frozenset[int]:
+        """Dynamic entries protected from eviction during their top-K streak."""
+        return frozenset(self._topk_streaks)
+
+    def observe(self, dynamic_entries: list[OpponentEntry], epoch: int) -> list[OpponentEntry]:
+        """Record this epoch's top-K membership and return the full benchmark ranking."""
+        ranked = sorted(dynamic_entries, key=lambda e: e.elo_frontier, reverse=True)
+        # A repeated sample cannot add an epoch. Missing or rewound epochs
+        # break every streak, even if the same entries are still at the top.
+        if self._last_epoch not in (epoch - 1, epoch):
+            self._topk_streaks.clear()
+        self._topk_streaks = {
+            entry.id: self._topk_streaks.get(entry.id, epoch)
+            for entry in ranked[: self.config.topk]
+        }
+        self._last_epoch = epoch
+        return ranked
 
     def evaluate(
         self,
@@ -41,32 +55,8 @@ class FrontierPromoter:
         frontier_entries: list[OpponentEntry],
         epoch: int,
     ) -> OpponentEntry | None:
-        """Find the best promotion candidate, or None."""
-        # Sort by elo_frontier descending.  Dynamic entries accumulate elo_frontier
-        # from matches against Frontier opponents (via RoleEloTracker "frontier"
-        # context), so this column reflects how well each Dynamic entry performs
-        # against the benchmark tier — the metric most relevant for promotion.
-        sorted_dynamics = sorted(
-            dynamic_entries, key=lambda e: e.elo_frontier, reverse=True
-        )
-
-        # Identify top-K
-        topk_entries = sorted_dynamics[: self.config.topk]
-        topk_ids = {e.id for e in topk_entries}
-
-        # Update streak tracking
-        # Add new top-K entries
-        for entry in topk_entries:
-            if entry.id not in self._topk_streaks:
-                self._topk_streaks[entry.id] = epoch
-
-        # Remove entries that dropped out of top-K
-        dropped = [eid for eid in self._topk_streaks if eid not in topk_ids]
-        for eid in dropped:
-            del self._topk_streaks[eid]
-
-        # Check each top-K entry (highest Elo first)
-        for entry in topk_entries:
+        """Observe a review epoch and find the strongest qualifying candidate."""
+        for entry in self.observe(dynamic_entries, epoch):
             if self.should_promote(entry, frontier_entries, epoch):
                 return entry
 
@@ -90,14 +80,12 @@ class FrontierPromoter:
         if not frontier_entries:
             return True
 
-        # 2. Must be in top-K (caller ensures this, but verify)
-        if candidate.id not in self._topk_streaks:
+        # 2–3. Count observed epochs inclusively: epochs 1 through 50 are
+        # 50 observations. A later query cannot advance an unobserved streak.
+        first_seen = self._topk_streaks.get(candidate.id)
+        if self._last_epoch != epoch or first_seen is None:
             return False
-
-        # 3. Streak duration (idempotent: repeated calls at the same epoch
-        #    produce the same result — no extra streak progress is granted)
-        first_seen = self._topk_streaks[candidate.id]
-        if epoch - first_seen < self.config.streak_epochs:
+        if epoch - first_seen + 1 < self.config.streak_epochs:
             return False
 
         # 4. Elo margin above weakest Frontier
@@ -105,17 +93,12 @@ class FrontierPromoter:
         if candidate.elo_frontier < weakest_frontier_elo + self.config.promotion_margin_elo:
             return False
 
-        # 5. Lineage overlap — same_lineage_count is the number of EXISTING
-        #    Frontier entries sharing the candidate's lineage (excluding the
-        #    candidate itself).  Blocking when count >= max_lineage_overlap means
-        #    the total after promotion would exceed the limit.  E.g. with
-        #    max_lineage_overlap=2: 1 existing same-lineage entry passes (total
-        #    becomes 2), 2 existing same-lineage entries blocks (total would be 3).
-        #
-        #    Normalize lineage: entries created via add_entry() may have
-        #    lineage_group=None, but clone_entry() assigns a synthetic
-        #    "lineage-{source_id}". Use the same fallback so null-lineage
-        #    candidates are still subject to the diversity cap.
+        # 5. Never replace a source's own frozen clone, even when the
+        # lineage limit permits several distinct members of that family.
+        if any(e.parent_entry_id == candidate.id for e in frontier_entries):
+            return False
+
+        # Match clone_entry's synthetic lineage for ungrouped sources.
         candidate_lineage = candidate.lineage_group or f"lineage-{candidate.id}"
         same_lineage_count = sum(
             1
@@ -123,7 +106,4 @@ class FrontierPromoter:
             if (e.lineage_group or f"lineage-{e.parent_entry_id or e.id}")
             == candidate_lineage
         )
-        if same_lineage_count >= self.config.max_lineage_overlap:
-            return False
-
-        return True
+        return same_lineage_count < self.config.max_lineage_overlap

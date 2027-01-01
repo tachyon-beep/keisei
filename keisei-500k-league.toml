@@ -114,4 +114,4 @@ refresh_interval_epochs = 100
 [league.gauntlet]
 enabled = true
 interval_epochs = 100
-games_per_matchup = 16
+games_per_matchup = 32       # 16 games per color per frozen milestone

@@ -202,8 +202,8 @@ class HistoricalLibrary:
         for entry in self.store.list_all_entries():  # Ascending creation epoch.
             if before_epoch is not None and entry.created_epoch >= before_epoch:
                 break
-            # Clones inherit the source epoch even after Dynamic training and
-            # promotion to Frontier. Retirement doesn't recover the old weights.
+            # A clone's epoch may date its source or its Frontier promotion.
+            # Neither makes the clone an original learner snapshot.
             if entry.parent_entry_id is not None or entry.role == Role.DYNAMIC or entry.update_count:
                 continue
 

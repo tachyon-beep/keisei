@@ -648,8 +648,10 @@ class OpponentStore:
             assert entry is not None
             return entry
 
-    def clone_entry(self, source_entry_id: int, new_role: Role, reason: str) -> OpponentEntry:
-        """Clone an entry: copy checkpoint into new per-entry dir, create DB row with lineage.
+    def clone_entry(
+        self, source_entry_id: int, new_role: Role, reason: str, *, created_epoch: int | None = None,
+    ) -> OpponentEntry:
+        """Clone a checkpoint with lineage, inheriting its epoch unless explicitly dated.
 
         Lifecycle invariants (§5.2, §7.1) are the CALLER's responsibility:
         - Dynamic clones: DynamicManager.admit() sets protection_remaining.
@@ -669,8 +671,10 @@ class OpponentStore:
             src_path = Path(source.checkpoint_path)
             existing_names = self._all_display_names_unlocked()
             entry_count = self._entry_count_unlocked()
-            display_name = _generate_display_name(source.created_epoch, existing_names, entry_count)
-            flavour_facts = _generate_flavour_facts(source.created_epoch + source_entry_id)
+            if created_epoch is None:
+                created_epoch = source.created_epoch
+            display_name = _generate_display_name(created_epoch, existing_names, entry_count)
+            flavour_facts = _generate_flavour_facts(created_epoch + source_entry_id)
             # Only Dynamic entries are trainable (§6.1, §6.2, §10).
             training_enabled = 1 if new_role == Role.DYNAMIC else 0
             cursor = self._conn.execute(
@@ -680,7 +684,7 @@ class OpponentStore:
                     parent_entry_id, lineage_group, training_enabled)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (display_name, json.dumps(flavour_facts), source.architecture,
-                 json.dumps(source.model_params), "", source.created_epoch,
+                 json.dumps(source.model_params), "", created_epoch,
                  new_role, EntryStatus.ACTIVE, source_entry_id,
                  source.lineage_group or f"lineage-{source_entry_id}",
                  training_enabled),
@@ -708,7 +712,7 @@ class OpponentStore:
                 "display_name": display_name,
                 "architecture": source.architecture,
                 "model_params": source.model_params,
-                "created_epoch": source.created_epoch,
+                "created_epoch": created_epoch,
                 "role": str(new_role),
                 "parent_entry_id": source_entry_id,
                 "lineage_group": source.lineage_group or f"lineage-{source_entry_id}",

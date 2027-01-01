@@ -125,11 +125,7 @@ class TestEvaluate:
 
         assert result is not None
         assert result.id == 1
-        # Promotion shouldn't happen before the streak requirement is met
-        assert first_promotion_epoch is not None
-        assert first_promotion_epoch >= config.streak_epochs, (
-            f"Promoted at epoch {first_promotion_epoch}, but streak_epochs={config.streak_epochs}"
-        )
+        assert first_promotion_epoch == config.streak_epochs - 1  # started at epoch zero
 
     def test_streak_tracking_across_reviews(self, config: FrontierStaticConfig) -> None:
         """Build streak, verify qualification, then drop out + reset."""
@@ -155,7 +151,7 @@ class TestEvaluate:
 
         # Re-introduce strong — streak should be reset
         result = promoter.evaluate([strong, medium, weak], frontier, 52)
-        # strong just re-entered at epoch 52, needs 50 more epochs
+        # strong just re-entered at epoch 52, starting a new streak
         # medium/weak are below elo margin, so no one qualifies
         assert result is None
 
@@ -177,58 +173,28 @@ class TestEvaluate:
 
 
 class TestShouldPromote:
-    def test_should_promote_checks_all_five_criteria(
-        self, config: FrontierStaticConfig
+    @pytest.mark.parametrize(
+        ("games", "elo", "expected"),
+        [(99, 1200, False), (100, 1149, False), (100, 1150, True), (200, 1200, True)],
+    )
+    def test_calibration_and_margin_boundaries(
+        self, config: FrontierStaticConfig, games: int, elo: float, expected: bool,
     ) -> None:
-        """Test each criterion independently fails, then all met -> True."""
         promoter = FrontierPromoter(config)
-        frontier = [
-            _make_entry(10, elo=1100, role=Role.FRONTIER_STATIC, lineage="lineage-x"),
-        ]
+        candidate = _make_entry(1, elo=elo, games=games)
+        frontier = [_make_entry(10, elo=1100, role=Role.FRONTIER_STATIC)]
+        for epoch in range(1, config.streak_epochs + 1):
+            promoter.observe([candidate], epoch)
+        assert promoter.should_promote(candidate, frontier, config.streak_epochs) is expected
 
-        # Criterion 1: games_played too low
-        low_games = _make_entry(1, elo=1200, games=50, lineage="lineage-a")
-        promoter._topk_streaks[1] = 0
-        assert promoter.should_promote(low_games, frontier, 100) is False
-
-        # Criterion 2: not in top-K tracking
-        no_streak = _make_entry(3, elo=1200, games=200, lineage="lineage-a")
-        # Don't add to _topk_streaks
-        assert promoter.should_promote(no_streak, frontier, 100) is False
-
-        # Criterion 3: streak too short
-        short_streak = _make_entry(2, elo=1200, games=200, lineage="lineage-a")
-        promoter._topk_streaks[2] = 80  # first seen at 80, current epoch 100 => 20 < 50
-        assert promoter.should_promote(short_streak, frontier, 100) is False
-
-        # Criterion 4: elo margin too low
-        low_elo = _make_entry(4, elo=1120, games=200, lineage="lineage-a")
-        promoter._topk_streaks[4] = 0
-        assert promoter.should_promote(low_elo, frontier, 100) is False
-
-        # Criterion 4 boundary: exactly at the margin (1100 + 50 = 1150) -> passes
-        boundary_elo = _make_entry(7, elo=1150, games=200, lineage="lineage-a")
-        promoter._topk_streaks[7] = 0
-        assert promoter.should_promote(boundary_elo, frontier, 100) is True
-
-        # Criterion 4 boundary: one below the margin (1149) -> fails
-        below_boundary = _make_entry(8, elo=1149, games=200, lineage="lineage-a")
-        promoter._topk_streaks[8] = 0
-        assert promoter.should_promote(below_boundary, frontier, 100) is False
-
-        # Criterion 5: lineage overlap
-        overlap = _make_entry(5, elo=1200, games=200, lineage="lineage-x")
-        frontier_overlap = [
-            _make_entry(10, elo=1100, role=Role.FRONTIER_STATIC, lineage="lineage-x"),
-            _make_entry(11, elo=1050, role=Role.FRONTIER_STATIC, lineage="lineage-x"),
-        ]
-        promoter._topk_streaks[5] = 0
-        assert promoter.should_promote(overlap, frontier_overlap, 100) is False
-
-        # All criteria met
-        good = _make_entry(6, elo=1200, games=200, lineage="lineage-a")
-        promoter._topk_streaks[6] = 0
-        assert promoter.should_promote(good, frontier, 100) is True
+    def test_only_topk_can_promote(self) -> None:
+        promoter = FrontierPromoter(_make_frontier_config(topk=1, streak_epochs=0))
+        leader = _make_entry(1, elo=1300, games=0)
+        runner_up = _make_entry(2, elo=1200, games=100)
+        frontier = [_make_entry(10, elo=1100, role=Role.FRONTIER_STATIC)]
+        assert promoter.evaluate([leader, runner_up], frontier, 1) is None
+        # Empty tiers have no benchmark, so only calibration matters for seeding.
+        assert promoter.evaluate([leader, runner_up], [], 2) is runner_up
 
     def test_should_promote_when_frontier_empty(
         self, config: FrontierStaticConfig
@@ -251,28 +217,21 @@ class TestShouldPromote:
             _make_entry(12, elo=1000, role=Role.FRONTIER_STATIC, lineage="lineage-y"),
         ]
 
-        # Same lineage as the 2 existing -> blocked (2 >= max_lineage_overlap=2)
-        same_lin = _make_entry(1, elo=1200, games=200, lineage="lineage-x")
-        promoter._topk_streaks[1] = 0
-        assert promoter.should_promote(same_lin, frontier, 100) is False
+        same = _make_entry(1, elo=1200, games=200, lineage="lineage-x")
+        different = _make_entry(2, elo=1200, games=200, lineage="lineage-z")
+        ungrouped = _make_entry(3, elo=1200, games=200)
+        for epoch in range(1, config.streak_epochs + 1):
+            promoter.observe([same, different, ungrouped], epoch)
+        assert not promoter.should_promote(same, frontier, config.streak_epochs)
+        assert promoter.should_promote(different, frontier, config.streak_epochs)
+        assert promoter.should_promote(ungrouped, frontier, config.streak_epochs)
 
-        # Different lineage -> allowed
-        diff_lin = _make_entry(2, elo=1200, games=200, lineage="lineage-z")
-        promoter._topk_streaks[2] = 0
-        assert promoter.should_promote(diff_lin, frontier, 100) is True
-
-        # None lineage on candidate -> normalizes to "lineage-3" (no frontier match)
-        no_lin = _make_entry(3, elo=1200, games=200, lineage=None)
-        promoter._topk_streaks[3] = 0
-        assert promoter.should_promote(no_lin, frontier, 100) is True
-
-        # None lineage but matching normalized lineage -> blocked
-        # Entry id=10 has lineage="lineage-x"; a candidate whose normalized
-        # lineage matches should be blocked by the 2 existing "lineage-x" entries.
-        matching_null = _make_entry(4, elo=1200, games=200, lineage=None)
-        promoter._topk_streaks[4] = 0
-        # Candidate id=4 normalizes to "lineage-4", no match → still passes
-        assert promoter.should_promote(matching_null, frontier, 100) is True
+        # Unassigned groups use the same synthetic lineage as clone_entry.
+        related = [
+            _make_entry(i, elo=1000, role=Role.FRONTIER_STATIC, lineage="lineage-3")
+            for i in (20, 21)
+        ]
+        assert not promoter.should_promote(ungrouped, related, config.streak_epochs)
 
 
 class TestEloFrontierPromotion:
@@ -307,7 +266,7 @@ class TestEloFrontierPromotion:
                 "elo_frontier": 950.0,
             }
         )
-        promoter._topk_streaks[candidate.id] = 0
+        promoter.observe([candidate], epoch=100)
         result = promoter.should_promote(candidate, frontier, epoch=100)
         assert result is True  # 950 >= 900 + 10
 
@@ -334,7 +293,7 @@ class TestEloFrontierPromotion:
                 "elo_frontier": 900.0,
             }
         )
-        promoter._topk_streaks[candidate.id] = 0
+        promoter.observe([candidate], epoch=100)
         result = promoter.should_promote(candidate, frontier, epoch=100)
         assert result is False  # 900 < 1000 + 10
 
@@ -366,44 +325,27 @@ class TestEvaluateEdgeCases:
         frontier = [_make_entry(10, elo=1000, role=Role.FRONTIER_STATIC)]
 
         result = promoter.evaluate(dynamics, frontier, epoch=0)
-        # Both entries are in top-K tracking
-        assert 1 in promoter._topk_streaks
-        assert 2 in promoter._topk_streaks
+        assert promoter.should_promote(dynamics[1], frontier, epoch=0)
         # Best candidate should be promoted (streak_epochs=0 means immediate)
         assert result is not None
         assert result.id == 1
 
 
 class TestStreakBoundary:
-    """Off-by-one tests for streak_epochs criterion (uses <, not <=)."""
-
-    def test_should_promote_streak_exact_boundary(self) -> None:
-        """first_seen=0, epoch=streak_epochs -> passes (epoch - first_seen == streak_epochs >= streak_epochs uses <)."""
-        config = _make_frontier_config(
-            streak_epochs=50,
-            min_games_for_promotion=0,
-            promotion_margin_elo=0.0,
-            max_lineage_overlap=10,
-        )
-        promoter = FrontierPromoter(config)
-        candidate = _make_entry(1, elo=1200, games=200, lineage="a")
+    @pytest.mark.parametrize("next_epoch", [2, 12, 250])
+    def test_rewind_or_gap_restarts_streak(self, next_epoch: int) -> None:
+        promoter = FrontierPromoter(_make_frontier_config(streak_epochs=2))
+        candidate = _make_entry(1, elo=1200, games=200)
         frontier = [_make_entry(10, elo=1000, role=Role.FRONTIER_STATIC)]
-        # Simulate: entered top-K at epoch 0
-        promoter._topk_streaks[candidate.id] = 0
-        # At epoch=50: epoch - first_seen = 50, criterion is < 50, so 50 < 50 is False -> passes
-        assert promoter.should_promote(candidate, frontier, epoch=50) is True
+        assert promoter.evaluate([candidate], frontier, 10) is None
+        assert promoter.evaluate([candidate], frontier, next_epoch) is None
+        assert promoter.evaluate([candidate], frontier, next_epoch + 1) is candidate
 
-    def test_should_promote_streak_one_short(self) -> None:
-        """first_seen=0, epoch=streak_epochs-1 -> fails the streak criterion."""
-        config = _make_frontier_config(
-            streak_epochs=50,
-            min_games_for_promotion=0,
-            promotion_margin_elo=0.0,
-            max_lineage_overlap=10,
-        )
-        promoter = FrontierPromoter(config)
-        candidate = _make_entry(1, elo=1200, games=200, lineage="a")
+    def test_duplicate_and_unobserved_epochs_do_not_advance_streak(self) -> None:
+        promoter = FrontierPromoter(_make_frontier_config(streak_epochs=2))
+        candidate = _make_entry(1, elo=1200, games=200)
         frontier = [_make_entry(10, elo=1000, role=Role.FRONTIER_STATIC)]
-        promoter._topk_streaks[candidate.id] = 0
-        # At epoch=49: epoch - first_seen = 49, criterion is < 50, so 49 < 50 is True -> fails
-        assert promoter.should_promote(candidate, frontier, epoch=49) is False
+        promoter.observe([candidate], 5)
+        assert promoter.evaluate([candidate], frontier, 5) is None
+        assert not promoter.should_promote(candidate, frontier, 6)
+        assert promoter.evaluate([candidate], frontier, 6) is candidate

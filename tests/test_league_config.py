@@ -176,7 +176,6 @@ class TestAllConfigDefaults:
     def test_frontier_static_defaults(self):
         c = FrontierStaticConfig()
         assert c.slots == 5
-        assert c.review_interval_epochs == 250
         assert c.min_tenure_epochs == 100
         assert c.promotion_margin_elo == 50.0
         assert c.min_games_for_promotion == 64

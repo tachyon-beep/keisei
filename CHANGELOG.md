@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Paired checkpoint evaluation compares both colors across common openings and move limits, including late-game conversions. The league presets now play 32 games per historical matchup.
+- Training supports a fixed learning-rate change after a chosen number of completed epochs, including on resume.
 - Sidecar tournaments and training now share an automatically managed league writer. The durable `.writer.db` inbox resumes unfinished writes on restart; keep it with the league database. Live boards, move histories and display heartbeats use a separate, disposable `.telemetry.db` so dashboard updates no longer compete with ratings.
 - **League tournaments** can run across multiple CPU workers, with a combined five-minute game rate, worker availability, queue depth and round progress. Watch match supports unrated three-player tournaments with standings and replays.
 - **Training dashboard** keeps the evaluation bar and move log next to the board, with a compact piece guide alongside on wide screens.
@@ -35,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently dropping work.
 
 ### Fixed
+- League training adapts opponent selection to completed learner games. Frontier reviews now use consecutive top-ranked epochs, avoid duplicate promotions and run every 10 epochs by default.
+- Replaying training after a checkpoint restore replaces stale metrics for those epochs instead of counting them twice.
 - Busy league databases no longer stall rollouts for live boards and heartbeats.
   Tournament workers retry writer reservations, publish completed ratings in
   batches and report recorded games rather than simulations. Style profiles

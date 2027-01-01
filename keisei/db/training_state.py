@@ -69,6 +69,9 @@ def apply_training_job(conn: sqlite3.Connection, operation: str, payload: dict[s
         conn.execute("UPDATE training_state SET total_epochs = ? WHERE id = 1", (payload["total_epochs"],))
     elif operation in ("trainer.summary", "trainer.progress"):
         if operation == "trainer.summary":
+            # A crash can leave published summaries ahead of the checkpoint.
+            # Replace a replayed epoch atomically, with a fresh dashboard cursor.
+            conn.execute("DELETE FROM metrics WHERE epoch = ?", (payload["metrics"]["epoch"],))
             insert_metrics(conn, payload["metrics"])
         _record_progress(
             conn, payload["epoch"], payload["step"], payload["checkpoint_path"],

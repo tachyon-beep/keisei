@@ -34,19 +34,24 @@ class TieredPool:
         store: OpponentStore,
         config: LeagueConfig,
         learner_lr: float = 0.0,
+        *,
+        scheduler: MatchScheduler | None = None,
     ) -> None:
         self.store = store
         self.config = config
 
-        promoter = FrontierPromoter(config.frontier)
-        self.frontier_manager = FrontierManager(store, config.frontier, promoter=promoter)
+        self._frontier_promoter = FrontierPromoter(config.frontier)
+        self.frontier_manager = FrontierManager(
+            store, config.frontier, promoter=self._frontier_promoter,
+            ensure_capacity=self._enforce_hard_cap,
+        )
         self.recent_manager = RecentFixedManager(store, config.recent)
         self.dynamic_manager = DynamicManager(store, config.dynamic)
         self.recent_manager.set_weakest_elo_fn(self.dynamic_manager.weakest_elo)
         self.historical_library = HistoricalLibrary(store, config.history)
         self.historical_library.refresh(0)
         self.role_elo_tracker = RoleEloTracker(store, config.elo)
-        self.scheduler = MatchScheduler(config.scheduler)
+        self.scheduler = scheduler or MatchScheduler(config.scheduler)
         self.gauntlet: HistoricalGauntlet | None = None
         if config.gauntlet.enabled:
             self.gauntlet = HistoricalGauntlet(
@@ -96,16 +101,6 @@ class TieredPool:
         """True when total active entries are below total tier capacity."""
         return self._total_active() < self._total_capacity()
 
-    def _frontier_promotion_candidate_ids(self) -> frozenset[int]:
-        """Return IDs of Dynamic entries currently in top-K for Frontier promotion.
-
-        These entries are protected from eviction per §7.2.
-        """
-        promoter = self.frontier_manager._promoter
-        if promoter is None:
-            return frozenset()
-        return frozenset(promoter._topk_streaks.keys())
-
     # ------------------------------------------------------------------
     # Snapshot
     # ------------------------------------------------------------------
@@ -141,8 +136,9 @@ class TieredPool:
                 # outermost level commits, so the whole operation is atomic.
                 with self.store.transaction():
                     # §7.2: exclude current Frontier promotion candidates from eviction
-                    promo_ids = self._frontier_promotion_candidate_ids()
-                    clone = self.dynamic_manager.admit(oldest, promotion_candidate_ids=promo_ids)
+                    clone = self.dynamic_manager.admit(
+                        oldest, promotion_candidate_ids=self._frontier_promoter.topk_ids,
+                    )
                     if clone is not None:
                         # Re-read total_active after the clone+eviction to get
                         # the current count before deciding whether to retire
@@ -178,28 +174,27 @@ class TieredPool:
 
         return entry
 
-    def _enforce_hard_cap(self) -> None:
-        """Retire oldest Recent Fixed entries until total active <= capacity."""
+    def _enforce_hard_cap(self, reserve: int = 0) -> bool:
+        """Reclaim oldest Recent Fixed seats, optionally reserving space for Frontier."""
         cap = self._total_capacity()
-        while self._total_active() > cap:
-            rf = self.store.list_by_role(Role.RECENT_FIXED)
-            if not rf:
-                logger.warning(
-                    "Pool over capacity (%d/%d) but no Recent Fixed entries "
-                    "to retire — cannot enforce hard cap",
-                    self._total_active(), cap,
-                )
-                break
-            # list_by_role returns entries ordered by created_epoch ASC
-            oldest = rf[0]
-            logger.info(
-                "Hard cap enforcement: retiring Recent Fixed id=%d "
-                "(pool %d/%d)",
-                oldest.id, self._total_active(), cap,
-            )
-            self.store.retire_entry(
-                oldest.id, "hard cap: pool exceeded max_active_entries"
-            )
+        total = self._total_active()
+        excess = total + reserve - cap
+        if excess <= 0:
+            return True
+
+        recent = self.store.list_by_role(Role.RECENT_FIXED)  # oldest first
+        if reserve and len(recent) <= excess:
+            # Frontier growth is optional. Never take the last learner
+            # snapshot or retire anything if there is no safe way to fit.
+            logger.info("Skipping Frontier promotion: no spare learner seat at cap %d", cap)
+            return False
+
+        for entry in recent[:excess]:
+            self.store.retire_entry(entry.id, "hard cap: pool exceeded max_active_entries")
+        if len(recent) < excess:
+            logger.warning("Pool exceeds capacity %d with no Recent Fixed entries left", cap)
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Queries
@@ -233,6 +228,8 @@ class TieredPool:
         """Run end-of-epoch maintenance (frontier review, historical refresh, etc.)."""
         if self.frontier_manager.is_due_for_review(epoch):
             self.frontier_manager.review(epoch)
+        else:
+            self._frontier_promoter.observe(self.store.list_by_role(Role.DYNAMIC), epoch)
         # A due sidecar benchmark selects strictly earlier checkpoints in
         # its enqueue transaction. Don't first repoint a slot at the learner.
         if self.historical_library.is_due_for_refresh(epoch) and not (

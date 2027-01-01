@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from keisei.config import DynamicConfig, FrontierStaticConfig, RecentFixedConfig
 from keisei.training.opponent_store import (
-    EntryStatus,
     OpponentEntry,
     OpponentStore,
     Role,
@@ -41,10 +40,13 @@ class FrontierManager:
         store: OpponentStore,
         config: FrontierStaticConfig,
         promoter: FrontierPromoter | None = None,
+        *,
+        ensure_capacity: Callable[[int], bool] | None = None,
     ) -> None:
         self._store = store
         self._config = config
         self._promoter = promoter
+        self._ensure_capacity = ensure_capacity
 
     def get_active(self) -> list[OpponentEntry]:
         """Return all active FRONTIER_STATIC entries."""
@@ -87,67 +89,38 @@ class FrontierManager:
         return selected
 
     def review(self, epoch: int) -> None:
-        """Review frontier entries for promotion from Dynamic tier.
-
-        When no promoter is configured (backward compat), this is a no-op.
-        Otherwise, evaluates Dynamic entries via the promoter, and if a
-        candidate qualifies, atomically clones it into Frontier and retires
-        the weakest/stalest Frontier entry if at capacity.
-
-        Only one retirement per review() call — by design, to prevent
-        wholesale turnover of the Frontier tier in a single epoch.  If the
-        tier is over capacity, successive review() calls will drain it by
-        one per review window.
-
-        Note: methods like list_by_role() acquire OpponentStore._lock inside
-        a transaction() that already holds it.  This is safe because the
-        store uses a threading.RLock (reentrant) specifically for this pattern.
-        """
+        """Atomically admit at most one frozen benchmark per review epoch."""
         if self._promoter is None:
-            return  # No-op when promoter not provided (backward compat)
-
-        dynamic_entries = self._store.list_by_role(Role.DYNAMIC)
-        frontier_entries = self._store.list_by_role(Role.FRONTIER_STATIC)
-
-        candidate = self._promoter.evaluate(dynamic_entries, frontier_entries, epoch)
-        if candidate is None:
             return
 
-        with self._store.transaction():
-            # Re-fetch inside transaction for accurate slot count.
-            # Retire BEFORE clone so that if retirement fails and the
-            # transaction rolls back, no orphaned checkpoint file is left
-            # from the clone's file copy (which is non-transactional).
-            frontier_entries = self._store.list_by_role(Role.FRONTIER_STATIC)
+        # Reserve the writer before ranking. Sidecar updates or retirements
+        # must not change the candidate between selection and checkpoint copy.
+        with self._store.transaction(immediate=True, operation="Frontier review"):
+            frontier_entries = self.get_active()
+            candidate = self._promoter.evaluate(
+                self._store.list_by_role(Role.DYNAMIC), frontier_entries, epoch
+            )
+            if candidate is None or any(
+                e.parent_entry_id is not None and e.created_epoch == epoch
+                for e in frontier_entries
+            ):
+                return
+
             retired_id = None
             if len(frontier_entries) >= self._config.slots:
                 retired_id = self._retire_weakest_or_stalest(
-                    frontier_entries, epoch,
-                    candidate_elo=candidate.elo_frontier,
+                    frontier_entries, epoch, candidate_elo=candidate.elo_frontier,
                 )
-                if retired_id is None:
-                    # All entries under tenure — skip promotion to respect cooldown.
-                    logger.info(
-                        "Frontier review: skipping promotion at epoch %d — "
-                        "no Frontier entry eligible for retirement (tenure)",
-                        epoch,
-                    )
+                if retired_id is None or len(frontier_entries) > self._config.slots:
+                    # Respect tenure; drain an oversized tier one seat per review.
                     return
-            # Re-validate candidate inside transaction (TOCTOU guard):
-            # the tournament thread may have retired this entry since we
-            # fetched it outside the lock.  clone_entry() checks status,
-            # but catching here avoids rolling back the retirement above.
-            fresh = self._store._get_entry(candidate.id)
-            if fresh is None or fresh.status != EntryStatus.ACTIVE:
-                logger.warning(
-                    "Frontier review: candidate %d retired by concurrent "
-                    "thread before promotion — skipping at epoch %d",
-                    candidate.id, epoch,
-                )
+            elif self._ensure_capacity is not None and not self._ensure_capacity(1):
                 return
+
             new_entry = self._store.clone_entry(
                 candidate.id,
                 Role.FRONTIER_STATIC,
+                created_epoch=epoch,
                 reason=(
                     f"promoted from Dynamic entry {candidate.id} "
                     f"({candidate.display_name}) at epoch {epoch}"
@@ -157,7 +130,7 @@ class FrontierManager:
         logger.info(
             "Frontier promotion: Dynamic entry %d (Elo=%.1f) promoted as entry %d, retired=%s",
             candidate.id,
-            candidate.elo_rating,
+            candidate.elo_frontier,
             new_entry.id,
             retired_id if retired_id is not None else "none",
         )

@@ -234,6 +234,20 @@ class TestGenerateRound:
 
 
 class TestEffectiveRatios:
+    @pytest.mark.parametrize("kwargs", [{"challenge_threshold": 1.1}, {"challenge_window": 0}, {"challenge_window": 0.5}])
+    def test_invalid_challenge_settings(self, kwargs):
+        with pytest.raises(ValueError, match="challenge_"):
+            _make_scheduler(**kwargs)
+
+    def test_dominance_expires_when_form_changes(self, full_entries):
+        scheduler = _make_scheduler(challenge_window=10)
+        for _ in range(10):
+            scheduler.record_learner_result(Role.DYNAMIC, won=True)
+        assert scheduler.effective_ratios(full_entries)[Role.DYNAMIC] == pytest.approx(1 / 3)
+        for _ in range(3):
+            scheduler.record_learner_result(Role.DYNAMIC, won=False)
+        assert scheduler.effective_ratios(full_entries)[Role.DYNAMIC] == pytest.approx(0.5)
+
     def test_full_pool_returns_config_ratios(self, full_entries):
         sched = MatchScheduler(MatchSchedulerConfig())
         ratios = sched.effective_ratios(full_entries)

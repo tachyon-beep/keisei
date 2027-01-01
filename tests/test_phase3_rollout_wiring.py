@@ -648,10 +648,10 @@ class TestFullFrontierPromotionCycle:
             )
             store._conn.commit()
 
-        # --- FrontierPromoter with streak_epochs=1 (fast for testing) ---
+        # --- FrontierPromoter with a two-epoch streak ---
         frontier_config = FrontierStaticConfig(
             slots=5,
-            streak_epochs=1,
+            streak_epochs=2,
             min_games_for_promotion=100,
             min_tenure_epochs=1,
             promotion_margin_elo=50.0,
@@ -670,9 +670,9 @@ class TestFullFrontierPromotionCycle:
 
         # First eval registers in top-K; streak not yet met
         candidate = promoter.evaluate(dynamic_entries, frontier_entries, epoch=100)
-        assert candidate is None or candidate.id == best_dynamic_id
+        assert candidate is None
 
-        # Second eval at epoch 101: streak_epochs=1 satisfied (101-100 >= 1)
+        # A second consecutive observation completes the streak.
         candidate = promoter.evaluate(dynamic_entries, frontier_entries, epoch=101)
         assert candidate is not None
         assert candidate.id == best_dynamic_id
