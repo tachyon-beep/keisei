@@ -83,8 +83,14 @@ def connect_telemetry(db_path: str, *, league_id: str | None = None) -> sqlite3.
     the league file cannot leak samples from the previous league. Ordinary
     polls and snapshots don't need to open the league file to validate it.
     """
-    conn = _connect(telemetry_path(db_path), busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
+    path = telemetry_path(db_path)
+    # Bootstrap must survive another process opening or checkpointing the WAL.
+    # Only a routine display sample can be dropped after the short timeout.
+    conn = _connect(path) if league_id is not None else _connect(path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)
     try:
+        # Losing the last display samples on power failure is acceptable. Don't
+        # force a disk sync under the writer lock on every heartbeat.
+        conn.execute("PRAGMA synchronous=NORMAL")
         if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
             if league_id is None:
                 with closing(_connect(db_path, busy_timeout_ms=TELEMETRY_BUSY_TIMEOUT_MS)) as league:

@@ -6,7 +6,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Timer
 from types import SimpleNamespace
 
 import pytest
@@ -161,6 +161,23 @@ def test_legacy_league_rows_do_not_supply_live_statistics(league: str) -> None:
     assert get_worker_health(league) == [] and read_heartbeat(league) is None
     assert read_game_snapshots(league) == []
     assert read_training_state(league)["checkpoint_path"] == "epoch4.pt"
+
+
+def test_worker_startup_waits_out_exclusive_display_open(league: str) -> None:
+    # Force contention during journal_mode negotiation, not the first INSERT.
+    _publish(league)
+    with closing(sqlite3.connect(telemetry_path(league), check_same_thread=False)) as owner:
+        owner.execute("PRAGMA journal_mode=DELETE")
+        owner.execute("BEGIN EXCLUSIVE")
+        release = Timer(0.3, owner.rollback)
+        release.start()
+        try:
+            init_db(league)
+        finally:
+            release.join()
+    write_worker_heartbeat(league, worker_id="second", pid=890, device="cpu")
+    assert {worker.worker_id for worker in get_worker_health(league)} == {"worker", "second"}
+    assert read_training_state(league)["current_step"] == 47
 
 
 def test_concurrent_bootstrap_publishes_one_schema_and_one_display_store(tmp_path: Path) -> None:
