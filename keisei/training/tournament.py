@@ -79,6 +79,7 @@ class LeagueTournament:
         device: str = "cuda:1",
         num_envs: int = 64,
         max_ply: int = 512,
+        move_count_scale: int | None = None,
         games_per_match: int = 3,
         k_factor: float = 16.0,
         pause_seconds: float = 5.0,
@@ -97,6 +98,7 @@ class LeagueTournament:
             device: Torch device for inference (should be separate from trainer).
             num_envs: Number of concurrent environments per match.
             max_ply: Maximum ply per game before truncation.
+            move_count_scale: Denominator for the move-count feature (defaults to max_ply).
             games_per_match: Total games to play per matchup (split across envs).
             k_factor: Elo K-factor. Lower than main loop (16 vs 32) since
                       these are calibration matches, not primary evaluations.
@@ -113,6 +115,7 @@ class LeagueTournament:
         self.device = torch.device(device)
         self.num_envs = num_envs
         self.max_ply = max_ply
+        self.move_count_scale = move_count_scale
         self.games_per_match = games_per_match
         self.k_factor = k_factor
         self.pause_seconds = pause_seconds
@@ -225,7 +228,8 @@ class LeagueTournament:
         vecenv = VecEnv(
             num_envs=num_envs,
             max_ply=self.max_ply,
-            observation_mode="katago",  # type: ignore[call-arg]
+            move_count_scale=self.move_count_scale,
+            observation_mode="katago",
             action_mode="spatial",
         )
 

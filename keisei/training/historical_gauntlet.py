@@ -35,6 +35,7 @@ class HistoricalGauntlet:
         device: str = "cpu",
         num_envs: int = 64,
         max_ply: int = 512,
+        move_count_scale: int | None = None,
     ) -> None:
         self.store = store
         self.role_elo_tracker = role_elo_tracker
@@ -45,6 +46,7 @@ class HistoricalGauntlet:
         self.device = torch.device(device)
         self.num_envs = num_envs
         self.max_ply = max_ply
+        self.move_count_scale = move_count_scale
 
     def set_stop_event(self, event: threading.Event) -> None:
         """Set the stop event (called by tournament to share its event)."""
@@ -95,10 +97,10 @@ class HistoricalGauntlet:
         # Drop trait releases OS resources when the Python reference is collected.
         if vecenv is None:
             from shogi_gym import VecEnv
-            # Native constructor supports these modes; its bundled stub omits them.
-            vecenv = VecEnv(  # type: ignore[call-arg]
+            vecenv = VecEnv(
                 num_envs=self.num_envs,
                 max_ply=self.max_ply,
+                move_count_scale=self.move_count_scale,
                 observation_mode="katago",
                 action_mode="spatial",
             )

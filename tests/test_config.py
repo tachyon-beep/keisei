@@ -166,6 +166,17 @@ num_layers = 4
 """
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("move_count_scale", "0"), ("move_count_scale", "65536"), ("move_count_scale", "true"),
+    ("steps_per_epoch", "0"), ("steps_per_epoch", "2.5"), ("max_ply", "65536"),
+])
+def test_invalid_horizons_rejected(tmp_path: Path, key: str, value: str) -> None:
+    path = tmp_path / "invalid.toml"
+    path.write_text(f"[training]\n{key} = {value}\n")
+    with pytest.raises(ValueError, match=key):
+        load_config(path)
+
+
 def test_max_ply_zero_rejected(tmp_path: Path) -> None:
     config_file = tmp_path / "bad.toml"
     config_file.write_text(_VALID_BASE.format(

@@ -37,14 +37,14 @@ class _Game:
     outcome: str
     # Candidate-relative balance AFTER the short horizon, only if still live.
     material_at_short: int | None
+    termination_reason: int = 0
 
 
-def _env(lanes: int, cap: int) -> Any:
+def _env(lanes: int, cap: int, move_count_scale: int | None = None) -> Any:
     from shogi_gym import VecEnv
 
-    return VecEnv(num_envs=lanes, max_ply=cap,
-                  observation_mode="katago",  # type: ignore[call-arg]
-                  action_mode="spatial")
+    return VecEnv(num_envs=lanes, max_ply=cap, move_count_scale=move_count_scale,
+                  observation_mode="katago", action_mode="spatial")
 
 
 def _openings(count: int, length: int, cap: int, seed: int) -> list[list[int]]:
@@ -75,10 +75,11 @@ def _openings(count: int, length: int, cap: int, seed: int) -> list[list[int]]:
 def _play(
     candidate: torch.nn.Module, reference: torch.nn.Module, prefixes: list[list[int]], *,
     offset: int, ref: int, color: int, cap: int, short_ply: int, seed: int,
+    move_count_scale: int | None = None,
 ) -> list[_Game]:
     """One wave per colour: all live lanes need the same model at each ply."""
     n = len(prefixes)
-    env = _env(n, cap)
+    env = _env(n, cap, move_count_scale)
     state = env.reset()
     for moves in zip(*prefixes, strict=True):
         state = env.step(list(moves))
@@ -123,7 +124,8 @@ def _play(
                 if ply == short_ply:
                     material[lane] = sign * int(state.step_metadata.material_balance[lane])
                 continue
-            games.append(_Game(offset + lane, ref, ("black", "white")[color], ply, outcome, material[lane]))
+            games.append(_Game(offset + lane, ref, ("black", "white")[color], ply, outcome, material[lane],
+                               int(state.step_metadata.termination_reason[lane])))
             active[lane] = False
         if len(games) == n:
             return games
@@ -168,6 +170,7 @@ def _estimate(values: NDArray[np.float64], *, delta: bool = False) -> dict[str, 
 def run_benchmark(
     candidates: list[Path], references: list[Path], *, config: Path | None = None,
     openings: int = 100, opening_plies: int = 8, short_ply: int = 512, long_ply: int = 768, seed: int = 0,
+    include_fixed_scale: bool = False,
 ) -> dict[str, Any]:
     """Compare fixed policies on CPU. The first candidate is the paired baseline."""
     if not candidates or not references:
@@ -186,26 +189,32 @@ def run_benchmark(
 
     panel = [load(path) for path in references]
     prefixes = _openings(openings, opening_plies, short_ply, seed)
+    conditions = [("short", short_ply, short_ply), ("long", long_ply, long_ply)]
+    if include_fixed_scale:
+        conditions.append(("long_fixed", long_ply, short_ply))
     baseline: dict[str, NDArray[np.float64]] = {}
     results = []
     for path in candidates:
         candidate = load(path)
         report: dict[str, Any] = {"candidate": str(path)}
         scores: dict[str, NDArray[np.float64]] = {}
-        for name, cap in (("short", short_ply), ("long", long_ply)):
+        for name, cap, scale in conditions:
             games = []
             for ref, reference in enumerate(panel):
                 for offset in range(0, openings, _BATCH):
                     batch = prefixes[offset:offset + _BATCH]
                     for color in (0, 1):
                         games.extend(_play(candidate, reference, batch, offset=offset, ref=ref, color=color,
-                                           cap=cap, short_ply=short_ply, seed=seed))
+                                           cap=cap, short_ply=short_ply, seed=seed, move_count_scale=scale))
             scores[name] = _scores(games, openings)
-            report[name] = {**_counts(games), "score": _estimate(scores[name]), "records": [vars(g) for g in games]}
+            report[name] = {**_counts(games), "max_ply": cap, "move_count_scale": scale,
+                            "score": _estimate(scores[name]), "records": [vars(g) for g in games]}
             if baseline:
                 report[name]["score_minus_first"] = _estimate(scores[name] - baseline[name], delta=True)
-            if name == "long":
+            if cap == long_ply:
                 report[name]["live_at_short"] = _conversion(games)
+        if include_fixed_scale:
+            report["long_fixed_minus_short_score"] = _estimate(scores["long_fixed"] - scores["short"], delta=True)
         report["long_minus_short_score"] = _estimate(scores["long"] - scores["short"], delta=True)
         if not baseline:
             baseline = scores
@@ -216,7 +225,8 @@ def run_benchmark(
         "config": str(config) if config else None, "models": models, "references": [str(p) for p in references],
         "torch": torch.__version__, "numpy": np.__version__, "cpu_threads": torch.get_num_threads(), "batch_size": _BATCH,
         "protocol": "Uniform legal prefixes. Policy seeds matched by opening, reference index and candidate colour. "
-                    "True caps change ply/cap inputs; live_at_short follows only the long run. Material is candidate-relative.",
+                    "Both players use the same clamped ply/scale input in each condition. long_fixed uses the short scale. "
+                    "live_at_short follows the respective long run. Material is candidate-relative.",
         "statistics": "Draws and truncations each score 0.5. Average colours and references per opening before paired differences. "
                       "Exploratory normal 95% intervals across openings, not training runs; null if no variation or one opening.",
         "prefixes": prefixes, "results": results,
@@ -233,6 +243,7 @@ def main() -> None:
     parser.add_argument("--opening-plies", type=int, default=8)
     parser.add_argument("--short-ply", type=int, default=512)
     parser.add_argument("--long-ply", type=int, default=768)
+    parser.add_argument("--include-fixed-scale", action="store_true", help="Also play long games with the short move-count scale")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=int, default=1, help="PyTorch CPU threads")
     args = vars(parser.parse_args())

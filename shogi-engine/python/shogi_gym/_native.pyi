@@ -68,7 +68,15 @@ class VecEnv:
     num_envs: int
     action_space_size: int
     observation_channels: int
-    def __init__(self, num_envs: int = 512, max_ply: int = 500) -> None: ...
+    def __init__(
+        self,
+        num_envs: int = 512,
+        max_ply: int = 500,
+        observation_mode: str = "default",
+        action_mode: str = "default",
+        *,
+        move_count_scale: int | None = None,
+    ) -> None: ...
     def reset(self) -> ResetResult: ...
     def step(self, actions: list[int], active_mask: list[bool] | None = None) -> StepResult: ...
 

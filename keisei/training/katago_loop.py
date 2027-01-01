@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
 import time
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -642,9 +643,10 @@ class KataGoTrainingLoop:
         else:
             from shogi_gym import VecEnv
 
-            self.vecenv = VecEnv(  # type: ignore[call-arg]  # PyO3 kwargs not visible to mypy
+            self.vecenv = VecEnv(
                 num_envs=config.training.num_games,
                 max_ply=config.training.max_ply,
+                move_count_scale=config.training.move_count_scale,
                 observation_mode="katago",
                 action_mode="spatial",
             )
@@ -766,6 +768,7 @@ class KataGoTrainingLoop:
                             device=tournament_device,
                             num_envs=config.league.tournament_num_envs,
                             max_ply=config.training.max_ply,
+                            move_count_scale=config.training.move_count_scale,
                         )
                     concurrent_pool = ConcurrentMatchPool(config.league.concurrency)
                     self._tournament = LeagueTournament(
@@ -777,6 +780,7 @@ class KataGoTrainingLoop:
                         k_factor=config.league.tournament_k_factor,
                         pause_seconds=config.league.tournament_pause_seconds,
                         max_ply=config.training.max_ply,
+                        move_count_scale=config.training.move_count_scale,
                         learner_entry_id=self._learner_entry_id,
                         historical_library=self.tiered_pool.historical_library,
                         gauntlet=gauntlet,
@@ -977,6 +981,9 @@ class KataGoTrainingLoop:
         start_epoch = self.epoch
         for epoch_i in range(start_epoch, start_epoch + num_epochs):
             self.epoch = epoch_i
+            epoch_start = time.monotonic()
+            if self.device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(self.device)
 
             # Sample opponent for this epoch (if league enabled)
             if self.scheduler is not None:
@@ -1837,19 +1844,20 @@ class KataGoTrainingLoop:
                                 "worker may be falling behind",
                                 depth, cap, epoch_i,
                             )
-                        alive = get_worker_health(self.db_path, stale_after_seconds=60)
-                        if not alive:
-                            logger.warning(
-                                "Dispatching tournament round with no healthy workers "
-                                "(queue depth %d/%d)",
-                                depth, cap,
-                            )
                         round_id = self._dispatcher.enqueue_round(epoch=epoch_i)
                         if round_id is not None:
                             logger.info(
                                 "Dispatched tournament round %d (queue %d/%d)",
                                 round_id, depth, cap,
                             )
+                            # Liveness is advisory. A locked dashboard must never cost a round.
+                            try:
+                                alive = get_worker_health(self.db_path, stale_after_seconds=60)
+                            except sqlite3.Error as exc:
+                                logger.warning("Worker health unavailable for round %d: %s", round_id, exc)
+                            else:
+                                if not alive:
+                                    logger.warning("No healthy workers reported for tournament round %d", round_id)
                 except Exception:
                     logger.exception("Dispatcher failed at epoch %d", epoch_i)
 
@@ -1888,6 +1896,14 @@ class KataGoTrainingLoop:
                 # Barrier after save — all ranks proceed together
                 if self.dist_ctx.is_distributed:
                     dist.barrier()
+
+            if self.dist_ctx.is_main and self.device.type == "cuda":
+                logger.info(
+                    "Epoch %d resources | elapsed=%.3fs peak_allocated_mib=%.1f peak_reserved_mib=%.1f",
+                    epoch_i, time.monotonic() - epoch_start,
+                    torch.cuda.max_memory_allocated(self.device) / 2**20,
+                    torch.cuda.max_memory_reserved(self.device) / 2**20,
+                )
 
     def _rotate_seat(self, epoch: int) -> OpponentEntry:
         """Publish a new league identity without restarting the learner."""
@@ -1964,7 +1980,7 @@ def main() -> None:
         parser.add_argument("config", type=Path, help="Path to TOML config file")
         parser.add_argument("--epochs", type=int, default=1000, help="Number of epochs")
         parser.add_argument("--steps-per-epoch", type=int, default=None,
-                            help="Steps per epoch (default: max_ply from config)")
+                            help="Override training.steps_per_epoch (defaults to training.max_ply)")
         parser.add_argument("--seed", type=int, default=42,
                             help="Base random seed (each rank adds its rank index)")
         args = parser.parse_args()
@@ -1974,7 +1990,13 @@ def main() -> None:
         seed_all_ranks(args.seed + dist_ctx.rank)
 
         config = load_config(args.config)
-        steps = args.steps_per_epoch or config.training.max_ply
+        if args.steps_per_epoch is not None and args.steps_per_epoch < 1:
+            parser.error("--steps-per-epoch must be positive")
+        steps = args.steps_per_epoch or config.training.steps_per_epoch or config.training.max_ply
+        logger.info(
+            "Horizon: max_ply=%d move_count_scale=%d steps_per_epoch=%d",
+            config.training.max_ply, config.training.move_count_scale or config.training.max_ply, steps,
+        )
         loop = KataGoTrainingLoop(config, dist_ctx=dist_ctx)
         loop.run(num_epochs=args.epochs, steps_per_epoch=steps)
     finally:

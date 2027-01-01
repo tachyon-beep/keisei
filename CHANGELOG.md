@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Training can set `steps_per_epoch` and `move_count_scale` independently of `max_ply`. Rebuild `shogi-gym` before use. Paired evaluation can compare longer games with the original move-count scale and now records the reason each game ended.
+- Tournament workers keep polling when the write queue is busy, and a locked dashboard heartbeat no longer prevents scheduling a round.
 - An offline league backup audit and an isolated SQLite/PostgreSQL workload comparison. These tools do not switch the training database.
 - Paired checkpoint evaluation compares both colors across common openings and move limits, including late-game conversions. The league presets now play 32 games per historical matchup.
 - Training supports a fixed learning-rate change after a chosen number of completed epochs, including on resume.

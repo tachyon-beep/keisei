@@ -38,12 +38,7 @@ static TEST_PANIC_AT_ENV: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 static TEST_PANIC_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Compile-time assertion: observation generators and action mappers must be ZSTs.
-// The rayon closure reconstructs these per-thread via ::new(). If a future generator
-// acquires state, this assertion will fail, forcing explicit resolution of the
-// sharing design (e.g., Arc<dyn Trait>).
-const _: () = assert!(std::mem::size_of::<DefaultObservationGenerator>() == 0);
-const _: () = assert!(std::mem::size_of::<KataGoObservationGenerator>() == 0);
+// The rayon closure reconstructs action mappers per thread, so they must be ZSTs.
 const _: () = assert!(std::mem::size_of::<DefaultActionMapper>() == 0);
 const _: () = assert!(std::mem::size_of::<SpatialActionMapper>() == 0);
 
@@ -121,16 +116,8 @@ fn compute_reward(result: &GameResult, last_mover: Color) -> f32 {
 // Mode enums for dynamic dispatch
 // ---------------------------------------------------------------------------
 //
-// COUPLING NOTE: Adding a new observation or action mode requires changes in
-// FOUR places:
-//   1. The `ObsMode` / `ActionMode` enum (here) — add variant + trait dispatch
-//   2. The `ObsModeTag` / `ActionModeTag` enum — add Copy variant
-//   3. The rayon closure's `match obs_tag { ... }` / `match act_tag { ... }`
-//   4. The `VecEnv::new()` string-to-enum match in the constructor
-// The `From<&ObsMode> for ObsModeTag` and `From<&ActionMode> for ActionModeTag`
-// impls below enforce at compile time that the Tag enums stay in sync with the
-// payload enums — a missing Tag variant will cause an exhaustive-match error.
-// The ZST compile-time assertions guard against generators with state.
+// Observation generators are shared by reference across rayon workers.
+// Action modes additionally require an ActionModeTag and per-thread dispatch.
 
 enum ObsMode {
     Default(DefaultObservationGenerator),
@@ -152,10 +139,15 @@ impl ObsMode {
         }
     }
 
-    fn generate(&self, state: &GameState, perspective: Color, buffer: &mut [f32]) {
+    fn generate(&self, state: &GameState, move_count_scale: u32, buffer: &mut [f32]) {
+        let perspective = state.position.current_player;
         match self {
-            ObsMode::Default(g) => g.generate(state, perspective, buffer),
-            ObsMode::KataGo(g) => g.generate(state, perspective, buffer),
+            ObsMode::Default(g) => {
+                g.generate_with_ply(state, perspective, state.ply, move_count_scale, buffer)
+            }
+            ObsMode::KataGo(g) => {
+                g.generate_with_ply(state, perspective, state.ply, move_count_scale, buffer)
+            }
         }
     }
 }
@@ -196,32 +188,11 @@ impl ActionMode {
     }
 }
 
-/// Tag enums for rayon closure dispatch (Copy + Send safe).
-/// Used inside parallel closures where we can't borrow the enum wrappers.
-/// NOTE: Assumes all generators are stateless ZSTs. If a future generator
-/// acquires state, per-thread reconstruction would create independent copies.
-#[derive(Copy, Clone)]
-enum ObsModeTag {
-    Default,
-    KataGo,
-}
+/// Stateless action mapper selection for rayon closure dispatch.
 #[derive(Copy, Clone)]
 enum ActionModeTag {
     Default,
     Spatial,
-}
-
-/// Compile-time safety: these `From` impls create an exhaustive match over every
-/// variant of the payload enum. If a new variant is added to `ObsMode` or
-/// `ActionMode` without a corresponding `Tag` variant, the match arm here will
-/// fail to compile, forcing the developer to update the tag enum as well.
-impl From<&ObsMode> for ObsModeTag {
-    fn from(mode: &ObsMode) -> Self {
-        match mode {
-            ObsMode::Default(_) => ObsModeTag::Default,
-            ObsMode::KataGo(_) => ObsModeTag::KataGo,
-        }
-    }
 }
 
 impl From<&ActionMode> for ActionModeTag {
@@ -242,6 +213,7 @@ pub struct VecEnv {
     games: Vec<GameState>,
     num_envs: usize,
     max_ply: u32,
+    move_count_scale: u32,
 
     // Rust-owned flat buffers written in-place each step
     obs_buffer: Vec<f32>,              // N * BUFFER_LEN
@@ -284,7 +256,7 @@ impl VecEnv {
         let obs_start = i * self.obs_buffer_len;
         let obs_slice = &mut self.obs_buffer[obs_start..obs_start + self.obs_buffer_len];
         self.obs_gen
-            .generate(&self.games[i], perspective, obs_slice);
+            .generate(&self.games[i], self.move_count_scale, obs_slice);
 
         let mask_start = i * self.action_space;
         let mask_slice = &mut self.legal_mask_buffer[mask_start..mask_start + self.action_space];
@@ -318,7 +290,8 @@ impl VecEnv {
         let obs_buf_len = self.obs_buffer_len;
         let act_space = self.action_space;
 
-        let obs_tag = ObsModeTag::from(&self.obs_gen);
+        let obs_gen = &self.obs_gen;
+        let move_count_scale = self.move_count_scale;
         let act_tag = ActionModeTag::from(&self.mapper);
 
         // Paused lanes retain their game and observation state, but previous
@@ -431,19 +404,7 @@ impl VecEnv {
                         terminal_obs_ptr.offset(i * obs_buf_len),
                         obs_buf_len,
                     );
-                    let perspective = game.position.current_player;
-                    match obs_tag {
-                        ObsModeTag::Default => DefaultObservationGenerator::new().generate(
-                            game,
-                            perspective,
-                            term_obs_slice,
-                        ),
-                        ObsModeTag::KataGo => KataGoObservationGenerator::new().generate(
-                            game,
-                            perspective,
-                            term_obs_slice,
-                        ),
-                    }
+                    obs_gen.generate(game, move_count_scale, term_obs_slice);
 
                     // Auto-reset
                     *game = GameState::with_max_ply(max_ply);
@@ -454,14 +415,7 @@ impl VecEnv {
 
                 let obs_slice =
                     std::slice::from_raw_parts_mut(obs_ptr.offset(i * obs_buf_len), obs_buf_len);
-                match obs_tag {
-                    ObsModeTag::Default => {
-                        DefaultObservationGenerator::new().generate(game, perspective, obs_slice)
-                    }
-                    ObsModeTag::KataGo => {
-                        KataGoObservationGenerator::new().generate(game, perspective, obs_slice)
-                    }
-                }
+                obs_gen.generate(game, move_count_scale, obs_slice);
 
                 let mask_slice =
                     std::slice::from_raw_parts_mut(mask_ptr.offset(i * act_space), act_space);
@@ -528,16 +482,7 @@ impl VecEnv {
                         obs_ptr.offset(i * obs_buf_len),
                         obs_buf_len,
                     );
-                    match obs_tag {
-                        ObsModeTag::Default => DefaultObservationGenerator::new().generate(
-                            game,
-                            perspective,
-                            obs_slice,
-                        ),
-                        ObsModeTag::KataGo => {
-                            KataGoObservationGenerator::new().generate(game, perspective, obs_slice)
-                        }
-                    }
+                    obs_gen.generate(game, move_count_scale, obs_slice);
 
                     let term_obs_slice = std::slice::from_raw_parts_mut(
                         terminal_obs_ptr.offset(i * obs_buf_len),
@@ -591,17 +536,26 @@ impl VecEnv {
 impl VecEnv {
     /// Create a new VecEnv with `num_envs` parallel games.
     /// `max_ply` must be 1..=65535, matching the u16 ply metadata contract.
+    /// `move_count_scale` (1..=65535, default `max_ply`) sets channel 43 to
+    /// min(ply / move_count_scale, 1) without changing when games end.
     #[new]
-    #[pyo3(signature = (num_envs = 512, max_ply = 500, observation_mode = "default", action_mode = "default"))]
+    #[pyo3(signature = (num_envs = 512, max_ply = 500, observation_mode = "default", action_mode = "default", *, move_count_scale = None))]
     pub fn new(
         num_envs: usize,
         max_ply: u32,
         observation_mode: &str,
         action_mode: &str,
+        move_count_scale: Option<i64>,
     ) -> PyResult<Self> {
         if !(1..=u32::from(u16::MAX)).contains(&max_ply) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "max_ply must be between 1 and 65535 (ply metadata range)",
+            ));
+        }
+        let move_count_scale = move_count_scale.unwrap_or(i64::from(max_ply));
+        if !(1..=i64::from(u16::MAX)).contains(&move_count_scale) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "move_count_scale must be between 1 and 65535",
             ));
         }
         let obs_mode = match observation_mode {
@@ -638,6 +592,7 @@ impl VecEnv {
             games,
             num_envs,
             max_ply,
+            move_count_scale: move_count_scale as u32,
             obs_buffer: vec![0.0; num_envs * obs_buf_len],
             legal_mask_buffer: vec![false; num_envs * act_space],
             reward_buffer: vec![0.0; num_envs],
@@ -978,50 +933,73 @@ mod tests {
     #[test]
     fn test_constructor_rejects_ply_limits_outside_metadata_range() {
         for max_ply in [0, u32::from(u16::MAX) + 1] {
-            assert!(VecEnv::new(1, max_ply, "default", "default").is_err());
+            assert!(VecEnv::new(1, max_ply, "default", "default", None).is_err());
         }
-        assert!(VecEnv::new(1, u32::from(u16::MAX), "default", "default").is_ok());
+        assert!(VecEnv::new(1, u32::from(u16::MAX), "default", "default", None).is_ok());
+    }
+
+    #[test]
+    fn test_move_count_scale_bounds() {
+        for scale in [-1, 0, 65536] {
+            assert!(VecEnv::new(1, 4, "default", "default", Some(scale)).is_err());
+        }
+
+        let _lock = TEST_PANIC_MUTEX.lock().unwrap();
+        for mode in ["default", "katago"] {
+            for scale in [1, 65535] {
+                let mut env = VecEnv::new(1, 1, mode, "default", Some(scale)).unwrap();
+                env.write_obs_and_mask(0);
+                let mv = env.legal_moves_cache[0][0];
+                assert_eq!(env.apply_moves(&[Some(mv)]), 0);
+                assert!(env.truncated_buffer[0]);
+                assert_eq!(
+                    &env.terminal_obs_buffer[43 * 81..44 * 81],
+                    &[1.0 / scale as f32; 81]
+                );
+                assert_eq!(&env.obs_buffer[43 * 81..44 * 81], &[0.0; 81]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_move_count_scale_clamps_without_changing_play_or_other_planes() {
+        let _lock = TEST_PANIC_MUTEX.lock().unwrap();
+        for mode in ["default", "katago"] {
+            let mut usual = VecEnv::new(1, 4, mode, "spatial", None).unwrap();
+            let mut fixed = VecEnv::new(1, 4, mode, "spatial", Some(2)).unwrap();
+            usual.write_obs_and_mask(0);
+            fixed.write_obs_and_mask(0);
+            for (ply, expected) in [0.0, 0.5, 1.0, 1.0, 0.0, 0.5].into_iter().enumerate() {
+                if ply > 0 {
+                    let mv = usual.legal_moves_cache[0][0];
+                    assert_eq!(usual.apply_moves(&[Some(mv)]), 0);
+                    assert_eq!(fixed.apply_moves(&[Some(mv)]), 0);
+                }
+                assert_eq!(fixed.truncated_buffer[0], ply == 4);
+                assert!(!fixed.terminated_buffer[0]);
+                assert_eq!(fixed.legal_mask_buffer, usual.legal_mask_buffer);
+                assert_eq!(&fixed.obs_buffer[..43 * 81], &usual.obs_buffer[..43 * 81]);
+                assert_eq!(&fixed.obs_buffer[44 * 81..], &usual.obs_buffer[44 * 81..]);
+                assert_eq!(&fixed.obs_buffer[43 * 81..44 * 81], &[expected; 81]);
+                assert_eq!(
+                    &usual.obs_buffer[43 * 81..44 * 81],
+                    &[(ply % 4) as f32 / 4.0; 81]
+                );
+                if ply == 4 {
+                    assert_eq!(&fixed.terminal_obs_buffer[43 * 81..44 * 81], &[1.0; 81]);
+                }
+            }
+        }
     }
 
     /// Test-only constructor that builds a default-mode VecEnv without PyO3.
     fn make_env(num_envs: usize, max_ply: u32) -> VecEnv {
-        let obs_mode = ObsMode::Default(DefaultObservationGenerator::new());
-        let action_mode = ActionMode::Default(DefaultActionMapper);
-        let obs_buf_len = obs_mode.buffer_len();
-        let act_space = action_mode.action_space_size();
-        let channels = obs_mode.channels();
-
-        let games: Vec<GameState> = (0..num_envs)
-            .map(|_| GameState::with_max_ply(max_ply))
-            .collect();
-
-        VecEnv {
-            games,
+        make_env_with_modes(
             num_envs,
             max_ply,
-            obs_buffer: vec![0.0; num_envs * obs_buf_len],
-            legal_mask_buffer: vec![false; num_envs * act_space],
-            reward_buffer: vec![0.0; num_envs],
-            terminated_buffer: vec![false; num_envs],
-            truncated_buffer: vec![false; num_envs],
-            captured_buffer: vec![255; num_envs],
-            term_reason_buffer: vec![0; num_envs],
-            ply_buffer: vec![0; num_envs],
-            material_balance_buffer: vec![0; num_envs],
-            terminal_obs_buffer: vec![0.0; num_envs * obs_buf_len],
-            current_players_buffer: vec![0; num_envs],
-            mapper: action_mode,
-            obs_gen: obs_mode,
-            obs_buffer_len: obs_buf_len,
-            action_space: act_space,
-            num_channels: channels,
-            legal_moves_cache: (0..num_envs).map(|_| Vec::new()).collect(),
-            move_histories: (0..num_envs).map(|_| Vec::new()).collect(),
-            episodes_completed: AtomicU64::new(0),
-            episodes_drawn: AtomicU64::new(0),
-            episodes_truncated: AtomicU64::new(0),
-            total_episode_ply: AtomicU64::new(0),
-        }
+            ObsMode::Default(DefaultObservationGenerator::new()),
+            ActionMode::Default(DefaultActionMapper),
+        )
     }
 
     /// Test-only constructor that builds a VecEnv with specified modes, without PyO3.
@@ -1043,6 +1021,7 @@ mod tests {
             games,
             num_envs,
             max_ply,
+            move_count_scale: max_ply,
             obs_buffer: vec![0.0; num_envs * obs_buf_len],
             legal_mask_buffer: vec![false; num_envs * act_space],
             reward_buffer: vec![0.0; num_envs],
@@ -1481,8 +1460,8 @@ mod tests {
         // Save terminal obs
         let terminal_obs: Vec<f32> = {
             let mut buf = vec![0.0f32; BUFFER_LEN];
-            let perspective = env.games[0].position.current_player;
-            env.obs_gen.generate(&env.games[0], perspective, &mut buf);
+            env.obs_gen
+                .generate(&env.games[0], env.move_count_scale, &mut buf);
             buf
         };
 

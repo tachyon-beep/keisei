@@ -36,17 +36,12 @@ impl ObservationGenerator for KataGoObservationGenerator {
         KATAGO_NUM_CHANNELS
     }
 
-    fn generate(&self, state: &GameState, perspective: Color, buffer: &mut [f32]) {
-        self.generate_with_ply(state, perspective, state.ply, buffer);
-    }
-}
-
-impl KataGoObservationGenerator {
-    pub(crate) fn generate_with_ply(
+    fn generate_with_ply(
         &self,
         state: &GameState,
         perspective: Color,
         ply: u32,
+        move_count_scale: u32,
         buffer: &mut [f32],
     ) {
         assert_eq!(
@@ -60,7 +55,7 @@ impl KataGoObservationGenerator {
         buffer.fill(0.0);
 
         // --- Channels 0-43: shared base channels ---
-        generate_base_channels(state, perspective, ply, buffer);
+        generate_base_channels(state, perspective, ply, move_count_scale, buffer);
 
         let pos = &state.position;
 

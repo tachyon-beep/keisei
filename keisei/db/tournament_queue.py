@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from keisei.db import writer
-from keisei.db._connection import _begin_claim, _begin_write, _connect
+from keisei.db._connection import WriterBusy, _begin_claim, _begin_write, _connect
 from keisei.db.telemetry import WORKER_HEARTBEAT_DDL, connect_telemetry
 
 DDL = """
@@ -136,7 +136,12 @@ def _queue_claim(db_path: str, operation: str, **payload: Any) -> Any:
         # This is only a hint: the writer reselects under BEGIN IMMEDIATE.
         if conn.execute(f"SELECT 1 FROM {table} WHERE status = 'pending' LIMIT 1").fetchone() is None:
             return None
-    return writer.submit(db_path, operation, payload)
+    try:
+        return writer.submit(db_path, operation, payload)
+    except WriterBusy:
+        # As with _begin_claim, a declined reservation left the work pending.
+        # An ambiguous acknowledgement must still propagate to the owner.
+        return None
 
 
 # ── Pairing queue ────────────────────────────────────────────────────

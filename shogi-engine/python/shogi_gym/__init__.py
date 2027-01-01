@@ -39,7 +39,7 @@ OBS_OPPONENT_PROMOTED_START = 22   # channels 22-27: opponent's promoted pieces
 OBS_CURRENT_HAND_START = 28        # channels 28-34: current player's hand (normalized)
 OBS_OPPONENT_HAND_START = 35       # channels 35-41: opponent's hand (normalized)
 OBS_PLAYER_INDICATOR = 42          # 1.0 if Black, 0.0 if White
-OBS_MOVE_COUNT = 43                # ply / max_ply
+OBS_MOVE_COUNT = 43                # min(ply / move_count_scale, 1); scale defaults to max_ply
 OBS_RESERVED_START = 44            # channels 44-45: reserved (zeros)
 OBS_NUM_CHANNELS = 46
 

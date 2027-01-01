@@ -74,6 +74,7 @@ def test_boundary_repetition_is_not_live_and_does_not_restart_a_finished_lane(po
     games = _play(policy, policy, prefixes, offset=0, ref=0, color=color, cap=13, short_ply=12, seed=8)
     assert [(g.plies, g.outcome) for g in games] == [(12, "draw"), (13, "truncation")]
     assert games[0].material_at_short is None
+    assert games[0].termination_reason == 2
     assert (games[1].material_at_short > 0) == (color == 1)
     assert _conversion(games)["games"] == 1
 
@@ -83,9 +84,10 @@ def test_true_caps_match_policy_draws_but_not_move_count_inputs(policy):
     trace = []
     handle = policy.register_forward_pre_hook(lambda _, args: trace.append(args[0].clone()))
 
-    def play(cap, offset=0, color=0):
+    def play(cap, offset=0, color=0, scale=None):
         trace.clear()
-        _play(policy, policy, prefixes[offset:], offset=offset, ref=0, color=color, cap=cap, short_ply=5, seed=7)
+        _play(policy, policy, prefixes[offset:], offset=offset, ref=0, color=color, cap=cap,
+              short_ply=5, seed=7, move_count_scale=scale)
         return torch.stack(trace)
 
     try:
@@ -96,6 +98,9 @@ def test_true_caps_match_policy_draws_but_not_move_count_inputs(policy):
         assert torch.equal(short[:, :, :43], long[:4, :, :43])
         assert torch.equal(long[:, 1:], play(7, offset=1))
         assert not torch.equal(long, play(7, color=1))
+        fixed = play(7, scale=5)
+        assert torch.equal(short, fixed[:4])
+        assert (fixed[4:, :, 43] == 1).all()
     finally:
         handle.remove()
 
@@ -110,6 +115,7 @@ def test_cli_reports_matched_replay_with_fixed_legacy_toml(policy, tmp_path, mon
         "paired_evaluation", "--candidate", str(paths[0]), "--candidate", str(paths[1]),
         "--reference", str(paths[2]), "--reference", str(paths[3]), "--config", str(config),
         "--openings", "2", "--opening-plies", "1", "--short-ply", "2", "--long-ply", "3", "--seed", "41",
+        "--include-fixed-scale",
     ])
     before = torch.get_rng_state()
     main()
@@ -117,7 +123,7 @@ def test_cli_reports_matched_replay_with_fixed_legacy_toml(policy, tmp_path, mon
     assert torch.equal(before, torch.get_rng_state())
     assert report["prefixes"] == _openings(2, length=1, cap=2, seed=41)
     first, second = report["results"]
-    for name, plies in (("short", 2), ("long", 3)):
+    for name, plies in (("short", 2), ("long", 3), ("long_fixed", 3)):
         arm = second[name]
         assert arm["records"] == first[name]["records"]
         assert arm["truncations"] == 8 and arm["draws"] == 0

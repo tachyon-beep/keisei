@@ -46,6 +46,7 @@ from keisei.training.concurrent_matches import (
     MatchResult,
     RoundStats,
 )
+from keisei.training.distributed import seed_all_ranks
 from keisei.training.dynamic_trainer import DynamicTrainer
 from keisei.training.historical_gauntlet import HistoricalGauntlet
 from keisei.training.historical_library import HistoricalSlot
@@ -82,6 +83,7 @@ class TournamentWorker:
         concurrency: ConcurrencyConfig,
         games_per_match: int = 3,
         max_ply: int = 512,
+        move_count_scale: int | None = None,
         max_staleness_epochs: int = 50,
         k_factor: float = 16.0,
         stop_event: threading.Event | None = None,
@@ -97,6 +99,7 @@ class TournamentWorker:
         self.concurrency = concurrency
         self.games_per_match = games_per_match
         self.max_ply = max_ply
+        self.move_count_scale = move_count_scale
         self.max_staleness_epochs = max_staleness_epochs
         self.k_factor = k_factor
         self._stop_event = stop_event or threading.Event()
@@ -147,9 +150,10 @@ class TournamentWorker:
             from shogi_gym import VecEnv
 
             def _default_factory() -> Any:
-                return VecEnv(  # type: ignore[call-arg]  # PyO3 kwargs are absent from the native stub.
+                return VecEnv(
                     num_envs=self.concurrency.total_envs,
                     max_ply=self.max_ply,
+                    move_count_scale=self.move_count_scale,
                     observation_mode="katago", action_mode="spatial",
                 )
 
@@ -219,6 +223,7 @@ class TournamentWorker:
                 GauntletConfig(games_per_matchup=claim.games_per_matchup),
                 stop_event=self._stop_event, device=str(self.device),
                 num_envs=self.concurrency.total_envs, max_ply=self.max_ply,
+                move_count_scale=self.move_count_scale,
             )
             played = gauntlet.run_gauntlet(
                 claim.epoch, learner, [HistoricalSlot(**row) for row in claim.slots],
@@ -429,6 +434,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--db-path", required=True)
     p.add_argument("--league-dir", required=True)
     p.add_argument("--worker-id", required=True)
+    p.add_argument("--seed", type=int, help="Seed this worker's policy sampling stream")
     p.add_argument("--device", default=None,
                    help="Override config.league.tournament_device")
     return p
@@ -457,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Config has no [league] section — nothing to do")
 
     device = args.device or cfg.league.tournament_device or "cuda:1"
+    if args.seed is not None:
+        seed_all_ranks(args.seed)
 
     init_db(args.db_path)
     worker = TournamentWorker(
@@ -467,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         concurrency=cfg.league.concurrency,
         games_per_match=cfg.league.tournament_games_per_match,
         max_ply=cfg.training.max_ply,
+        move_count_scale=cfg.training.move_count_scale,
         max_staleness_epochs=cfg.league.max_staleness_epochs,
         k_factor=cfg.league.tournament_k_factor,
         stop_event=stop_event,

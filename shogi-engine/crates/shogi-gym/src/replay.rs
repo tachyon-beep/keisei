@@ -10,6 +10,7 @@ use crate::action_mapper::ActionMapper;
 use crate::katago_observation::{
     KATAGO_BUFFER_LEN, KATAGO_NUM_CHANNELS, KataGoObservationGenerator,
 };
+use crate::observation::ObservationGenerator;
 use crate::spatial_action_mapper::SpatialActionMapper;
 use crate::spectator_data::hand_piece_char;
 
@@ -109,6 +110,7 @@ pub fn replay_game(
                 &game,
                 mover,
                 ply_offset.saturating_add(game.ply),
+                max_ply,
                 &mut observations[i * KATAGO_BUFFER_LEN..ply * KATAGO_BUFFER_LEN],
             );
             policy.push(action as i64);

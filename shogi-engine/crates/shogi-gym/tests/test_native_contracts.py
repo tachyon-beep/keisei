@@ -88,6 +88,21 @@ def test_vector_ply_limit_accepts_the_u16_upper_boundary():
     assert VecEnv(num_envs=1, max_ply=65535).num_envs == 1
 
 
+@pytest.mark.parametrize("scale", [-1, 0, 65536])
+def test_vector_rejects_invalid_move_count_scale(scale):
+    with pytest.raises(ValueError, match="move_count_scale"):
+        VecEnv(1, move_count_scale=scale)
+
+
+@pytest.mark.parametrize("scale,denominator", [(None, 768), (512, 512)])
+def test_vector_move_count_scale_keyword(scale, denominator):
+    env = VecEnv(1, 768, "katago", "spatial", move_count_scale=scale)
+    reset = env.reset()
+    assert np.all(reset.observations[0, 43] == 0)
+    step = env.step([int(np.flatnonzero(reset.legal_masks[0])[0])])
+    assert np.all(step.observations[0, 43] == np.float32(1 / denominator))
+
+
 def test_spectator_ply_limit_must_be_positive():
     with pytest.raises(ValueError, match="positive"):
         SpectatorEnv(max_ply=0)

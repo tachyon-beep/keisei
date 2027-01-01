@@ -27,6 +27,8 @@ class TrainingConfig:
     checkpoint_dir: str
     algorithm_params: dict[str, Any]
     use_amp: bool = False
+    move_count_scale: int | None = None
+    steps_per_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -584,8 +586,14 @@ def load_config(path: Path) -> AppConfig:
         raise ValueError(f"num_games must be 1-512, got {num_games}")
 
     max_ply = t.get("max_ply", 500)
-    if max_ply <= 0:
-        raise ValueError(f"max_ply must be positive, got {max_ply}")
+    if type(max_ply) is not int or not 1 <= max_ply <= 65535:
+        raise ValueError(f"max_ply must be an integer in 1..65535, got {max_ply}")
+    move_count_scale = t.get("move_count_scale")
+    if move_count_scale is not None and (type(move_count_scale) is not int or not 1 <= move_count_scale <= 65535):
+        raise ValueError("move_count_scale must be an integer in 1..65535")
+    steps_per_epoch = t.get("steps_per_epoch")
+    if steps_per_epoch is not None and (type(steps_per_epoch) is not int or steps_per_epoch < 1):
+        raise ValueError("steps_per_epoch must be a positive integer")
 
     algorithm = t.get("algorithm", "katago_ppo")
     if algorithm not in VALID_ALGORITHMS:
@@ -618,6 +626,8 @@ def load_config(path: Path) -> AppConfig:
         checkpoint_dir=checkpoint_dir,
         algorithm_params=algorithm_params,
         use_amp=use_amp,
+        move_count_scale=move_count_scale,
+        steps_per_epoch=steps_per_epoch,
     )
 
     d = raw.get("display", {})

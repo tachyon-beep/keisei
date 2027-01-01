@@ -187,7 +187,7 @@ class DemonstratorRunner(threading.Thread):
                 from shogi_gym import VecEnv
                 env = VecEnv(
                     num_envs=1, max_ply=512,
-                    observation_mode="katago",  # type: ignore[call-arg]
+                    observation_mode="katago",
                     action_mode="spatial",
                 )
             except ImportError:

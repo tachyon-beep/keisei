@@ -9,7 +9,7 @@
 //!  Ch 28-34: Current player's hand counts        (7 types, normalized, constant plane)
 //!  Ch 35-41: Opponent's hand counts              (same)
 //!  Ch 42:    Player indicator (1.0 = Black, 0.0 = White), constant plane
-//!  Ch 43:    Move count (ply / max_ply), constant plane
+//!  Ch 43:    Move count (min(ply / move_count_scale, 1)), constant plane
 //!  Ch 44-45: Reserved (zeros)
 
 use pyo3::prelude::*;
@@ -79,7 +79,13 @@ pub(crate) fn promoted_channel(pt: PieceType) -> usize {
 /// Generate the base 44 channels shared by all observation generators.
 /// Writes channels 0-43 into the first 44*81 elements of `buffer`.
 /// Buffer must have length >= 44 * NUM_SQUARES.
-pub fn generate_base_channels(state: &GameState, perspective: Color, ply: u32, buffer: &mut [f32]) {
+pub fn generate_base_channels(
+    state: &GameState,
+    perspective: Color,
+    ply: u32,
+    move_count_scale: u32,
+    buffer: &mut [f32],
+) {
     assert!(
         buffer.len() >= 44 * NUM_SQUARES,
         "generate_base_channels requires buffer.len() >= {} (got {})",
@@ -147,10 +153,10 @@ pub fn generate_base_channels(state: &GameState, perspective: Color, ply: u32, b
     buffer[start..start + NUM_SQUARES].fill(player_indicator);
 
     // --- Channel 43: Move count ---
-    let move_count = if state.max_ply == 0 {
+    let move_count = if move_count_scale == 0 {
         0.0_f32
     } else {
-        (ply as f32 / state.max_ply as f32).clamp(0.0, 1.0)
+        (ply as f32 / move_count_scale as f32).min(1.0)
     };
     let start = 43 * NUM_SQUARES;
     buffer[start..start + NUM_SQUARES].fill(move_count);
@@ -165,7 +171,19 @@ pub trait ObservationGenerator: Send + Sync {
     /// Fill `buffer` with the observation for `state` from `perspective`'s point of view.
     ///
     /// `buffer` must have length `self.channels() * 81`.
-    fn generate(&self, state: &GameState, perspective: Color, buffer: &mut [f32]);
+    fn generate(&self, state: &GameState, perspective: Color, buffer: &mut [f32]) {
+        self.generate_with_ply(state, perspective, state.ply, state.max_ply, buffer);
+    }
+
+    /// Use an explicit ply and denominator for channel 43, independent of adjudication.
+    fn generate_with_ply(
+        &self,
+        state: &GameState,
+        perspective: Color,
+        ply: u32,
+        move_count_scale: u32,
+        buffer: &mut [f32],
+    );
 
     /// Number of channels in the observation.
     fn channels(&self) -> usize;
@@ -196,7 +214,14 @@ impl ObservationGenerator for DefaultObservationGenerator {
         NUM_CHANNELS
     }
 
-    fn generate(&self, state: &GameState, perspective: Color, buffer: &mut [f32]) {
+    fn generate_with_ply(
+        &self,
+        state: &GameState,
+        perspective: Color,
+        ply: u32,
+        move_count_scale: u32,
+        buffer: &mut [f32],
+    ) {
         assert_eq!(
             buffer.len(),
             BUFFER_LEN,
@@ -210,7 +235,7 @@ impl ObservationGenerator for DefaultObservationGenerator {
         buffer.fill(0.0);
 
         // Channels 0-43: shared base channels
-        generate_base_channels(state, perspective, state.ply, buffer);
+        generate_base_channels(state, perspective, ply, move_count_scale, buffer);
 
         // Channels 44-45 are already zeroed by the initial fill(0.0).
     }

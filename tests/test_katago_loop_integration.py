@@ -366,6 +366,17 @@ def test_mixed_game_endings_share_a_denominator_and_persist_diagnostics(katago_c
     assert 0 <= row["clip_fraction"] <= 1
 
 
+def test_worker_telemetry_lock_does_not_drop_a_tournament_round(katago_config):
+    league = LeagueConfig(tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=1)
+    config = dataclasses.replace(katago_config, league=league)
+    loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
+    with patch("keisei.db.tournament_queue.get_worker_health", side_effect=sqlite3.OperationalError("database is locked")):
+        loop.run(num_epochs=2, steps_per_epoch=2)
+    with closing(sqlite3.connect(loop.db_path)) as db:
+        rounds = db.execute("SELECT DISTINCT enqueued_epoch FROM tournament_pairing_queue WHERE status='pending'").fetchall()
+        assert rounds == [(1,)]  # The second rotation admits the third player, making the first round eligible.
+
+
 @pytest.mark.parametrize("seat_interval", [2, 5])
 def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(katago_config, seat_interval):
     from keisei.config import GauntletConfig, HistoricalLibraryConfig

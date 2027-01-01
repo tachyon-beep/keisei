@@ -7,11 +7,13 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import partial
 from typing import Any
 
 from keisei.db import update_heartbeat, write_game_snapshots
 from keisei.db._connection import WriterBusy
+from keisei.db.telemetry import connect_telemetry
 from keisei.db.training_state import sample_time
 
 logger = logging.getLogger(__name__)
@@ -74,6 +76,14 @@ class TelemetryWriter:
         self._thread.join()
 
     def _run(self) -> None:
+        with ExitStack() as resources:
+            self._drain(resources)
+
+    def _drain(self, resources: ExitStack) -> None:
+        # Keep the WAL open between short-lived dashboard writes. Otherwise the
+        # last close repeatedly takes an exclusive lock to checkpoint and unlink
+        # the WAL while other processes are opening it. Never pin a read transaction.
+        anchor = None
         while True:
             with self._ready:
                 while self._heartbeat is None and self._snapshots is None and not self._closing:
@@ -89,6 +99,9 @@ class TelemetryWriter:
                     return
 
             try:
+                if anchor is None:
+                    anchor = connect_telemetry(self._db_path)
+                    resources.callback(anchor.close)
                 write()
             except WriterBusy:
                 # The reservation helper already logged the contention. Never retry stale samples.

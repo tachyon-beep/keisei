@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from keisei.db import SCHEMA_VERSION, _connect, init_db
+from keisei.db._connection import WriterBusy
 from keisei.db.telemetry import telemetry_path
 from keisei.db.tournament_queue import (
     ClaimedPairing,
@@ -66,6 +67,21 @@ def _seed_entries(db: str, n: int = 3) -> list[int]:
         return ids
     finally:
         conn.close()
+
+
+def test_busy_inbox_defers_claim_without_losing_the_pairing(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = _seed_entries(db, 2)
+    enqueue_pairings(db, round_id=1, epoch=1, pairings=[(a, b, 2)])
+
+    def busy(*args: object, **kwargs: object) -> None:
+        raise WriterBusy("inbox reservation declined")
+
+    with writer_session(db):
+        with monkeypatch.context() as patch:
+            patch.setattr("keisei.db.writer._begin_write", busy)
+            assert claim_next_pairings_batch(db, worker_id="w", limit=2, current_epoch=1, max_staleness_epochs=5) == []
+        claim = claim_next_pairing(db, worker_id="w")
+        assert claim is not None and (claim.entry_a_id, claim.entry_b_id) == (a, b)
 
 
 # ── Schema tests ─────────────────────────────────────────────────────

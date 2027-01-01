@@ -176,7 +176,7 @@ def _play_evaluation_games(
 
     generator = torch.Generator(device=device).manual_seed(seed)
     env = VecEnv(num_envs=1, max_ply=max_ply,
-                 observation_mode="katago",  # type: ignore[call-arg]
+                 observation_mode="katago",
                  action_mode="spatial")
     wins = losses = draws = truncations = 0
     for game_i in range(games):
