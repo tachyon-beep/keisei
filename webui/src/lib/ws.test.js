@@ -34,6 +34,15 @@ beforeEach(() => {
 })
 
 describe('handleMessage — init', () => {
+  it('counts completed games across initial batches without waiting for another trainer heartbeat', () => {
+    const init = { type: 'init', training_state: { current_epoch: 3 }, metrics: [{ episodes_completed: 15 }] }
+    handleMessage(init)
+    handleMessage({ type: 'metrics_update', rows: [{ episodes_completed: 2 }, { episodes_completed: 3 }] })
+    expect(get(trainingState).episodes).toBe(20)
+    handleMessage(init)
+    expect(get(trainingState).episodes).toBe(15)
+  })
+
   it('clears completed-round and profile data when reconnecting to an empty run', () => {
     tournamentStats.set({ active_slots: 4 })
     styleProfilesRaw.set([{ checkpoint_id: 1 }])

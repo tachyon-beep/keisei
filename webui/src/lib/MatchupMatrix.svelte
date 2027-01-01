@@ -26,7 +26,8 @@
     ? new Set($leagueEntries.filter(e => e.display_name === learnerName).map(e => e.id))
     : new Set()
 
-  $: hasTrainerRow = learnerName && trainerSnapshotIds.size > 0
+  // A single snapshot already has its own row and filter option.
+  $: hasTrainerRow = trainerSnapshotIds.size > 1
 
   // Matrix participants: all entries + optionally a synthetic trainer row
   // The trainer row id is 'trainer' (string, won't collide with numeric ids)
@@ -68,32 +69,21 @@
   // Build h2h map from pre-aggregated backend data + trainer aggregation
   // Uses headToHead store for individual entry pairs, then adds trainer synthetic row
   $: h2h = (() => {
-    // Start with a copy of the pre-aggregated headToHead data
+    if (!hasTrainerRow) return $headToHead
     const map = new Map($headToHead)
 
     // Add trainer aggregation: sum all trainer snapshot h2h vs non-trainer entries
-    if (hasTrainerRow) {
-      // Collect all opponent IDs that trainer snapshots have played against
-      const opponentIds = new Set()
-      for (const [key] of map) {
-        const [aStr, bStr] = key.split('-')
-        const a = Number(aStr), b = Number(bStr)
-        if (trainerSnapshotIds.has(a) && !trainerSnapshotIds.has(b)) opponentIds.add(b)
-        if (trainerSnapshotIds.has(b) && !trainerSnapshotIds.has(a)) opponentIds.add(a)
+    for (const { id } of entries) {
+      if (trainerSnapshotIds.has(id)) continue
+      let w = 0, l = 0, d = 0
+      for (const trainerId of trainerSnapshotIds) {
+        const rec = map.get(`${trainerId}-${id}`)
+        if (rec) { w += rec.w; l += rec.l; d += rec.d }
       }
-
-      // Aggregate trainer vs each opponent
-      for (const oppId of opponentIds) {
-        let w = 0, l = 0, d = 0
-        for (const trainerId of trainerSnapshotIds) {
-          const rec = map.get(`${trainerId}-${oppId}`)
-          if (rec) { w += rec.w; l += rec.l; d += rec.d }
-        }
-        if (w + l + d > 0) {
-          const total = w + l + d
-          map.set(`trainer-${oppId}`, { w, l, d, total, winRate: w / total })
-          map.set(`${oppId}-trainer`, { w: l, l: w, d, total, winRate: l / total })
-        }
+      const total = w + l + d
+      if (total > 0) {
+        map.set(`trainer-${id}`, { w, l, d, total, winRate: w / total })
+        map.set(`${id}-trainer`, { w: l, l: w, d, total, winRate: l / total })
       }
     }
 
@@ -114,7 +104,7 @@
     // cellData closes over both stores; declare those reactive dependencies.
     h2h; trainerSnapshotIds
     rows = matchupRows(participants, cellData, selectedPlayer)
-    hasAnyRecords = matchupRows(participants, cellData).length > 0
+    hasAnyRecords = rows.length > 0 || (selectedPlayer !== '' && matchupRows(participants, cellData).length > 0)
   }
   $: if (selectedPlayer && !participants.some(p => String(p.id) === selectedPlayer)) selectedPlayer = ''
 
@@ -247,6 +237,7 @@
   }
 
   .matrix {
+    width: 100%;
     margin-inline: auto;
     border-collapse: collapse;
     font-size: 15px;
@@ -274,8 +265,11 @@
   }
 
   .row-header {
+    position: sticky;
+    left: 0;
+    background-color: var(--bg-secondary);
     text-align: right;
-    padding: 6px 10px;
+    padding: 6px;
     font-size: 14px;
     font-weight: 600;
     color: var(--text-muted);
@@ -292,10 +286,10 @@
 
   td {
     text-align: center;
-    padding: 6px 8px;
-    min-width: 50px;
+    padding: 6px 2px;
+    min-width: 34px;
     font-family: monospace;
-    font-size: 14px;
+    font-size: clamp(12px, 0.77vw, 14px);
     font-weight: 600;
     border: 1px solid var(--border-subtle);
     color: var(--text-primary);
@@ -395,7 +389,6 @@
   .matrix-desktop { display: contents; }
 
   @media (max-width: 768px) {
-    .h2h-list-view { display: flex; }
     .matrix-desktop { display: none; }
   }
 
@@ -444,7 +437,6 @@
   .versus { color: var(--text-muted); }
   @media (max-width: 768px) {
     .list-toggle { display: none; }
-    .h2h-list-view, .h2h-list-view.expanded { display: flex; overflow: visible; max-height: none; }
-    .matrix-card { overflow: visible; }
+    .h2h-list-view, .h2h-list-view.expanded { display: flex; flex: none; max-height: 55vh; }
   }
 </style>

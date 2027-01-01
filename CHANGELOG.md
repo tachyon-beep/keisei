@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Run details are always visible in the dashboard header. The League view separates games played from parallel boards and avoids duplicate single-player aggregates in the matchup matrix.
 - Training can set `steps_per_epoch` and `move_count_scale` independently of `max_ply`. Rebuild `shogi-gym` before use. Paired evaluation can compare longer games with the original move-count scale and now records the reason each game ended.
 - Tournament workers keep polling when the write queue is busy, and a locked dashboard heartbeat no longer prevents scheduling a round.
 - An offline league backup audit and an isolated SQLite/PostgreSQL workload comparison. These tools do not switch the training database.

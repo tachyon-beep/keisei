@@ -31,6 +31,12 @@ it('filters from the named player perspective and distinguishes no games from no
   headToHeadRaw.set([]); await tick()
   expect(document.querySelector('.empty').textContent).toContain('No matchup data yet')
 })
+it('shows a single learner snapshot once rather than as its own aggregate', async () => {
+  component.$set({ learnerName: 'No games' }); await tick()
+  expect(document.querySelectorAll('.row-header')).toHaveLength(3)
+  expect(document.querySelectorAll('option[value="trainer"]')).toHaveLength(0)
+})
+
 it('marks trainer aggregate distinctly and excludes its own snapshots', async () => {
   component.$set({ learnerName: 'Same long player name' }); await tick()
   // Both entries are the trainer snapshots: no synthetic aggregate pair between them.

@@ -123,12 +123,21 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(connect, delay)
 }
 
+// A finished run may never send training_status after init. Count the
+// initial metrics and subsequent batches once, before the chart prunes them.
+function completedGames(rows) {
+  return rows.reduce((total, row) => total + (row.episodes_completed ?? 0), 0)
+}
+
 export function handleMessage(msg) {
   switch (msg.type) {
     case 'init':
       games.set(msg.games || [])
       metrics.set(msg.metrics || [])
-      trainingState.set(msg.training_state || null)
+      trainingState.set(msg.training_state ? {
+        ...msg.training_state,
+        episodes: msg.training_state.episodes ?? completedGames(msg.metrics || []),
+      } : null)
       leagueEntries.set(msg.league_entries || [])
       diffLeagueEntries(msg.league_entries || [])
       leagueResults.set(msg.league_results || [])
@@ -170,9 +179,13 @@ export function handleMessage(msg) {
       break
     }
 
-    case 'metrics_update':
-      appendMetrics(msg.rows || [])
+    case 'metrics_update': {
+      const rows = msg.rows || []
+      appendMetrics(rows)
+      const completed = completedGames(rows)
+      if (completed) trainingState.update(state => state && { ...state, episodes: (state.episodes ?? 0) + completed })
       break
+    }
 
     case 'training_status':
       if (Object.hasOwn(msg, 'training_state')) {

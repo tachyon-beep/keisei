@@ -42,10 +42,20 @@ it('keeps the Keisei banner when a named learner connects', async () => {
   trainingState.set(null)
   await tick()
   expect(document.querySelector('.status-bar h1').textContent).toBe('Keisei')
-  trainingState.set({ learner_entry_id: 2, display_name: 'Musashi' })
+  trainingState.set({
+    learner_entry_id: 2, display_name: 'Musashi', status: 'running', current_epoch: 1000, total_epochs: 1000,
+    episodes: 320, config_json: JSON.stringify({ training: { num_games: 64, algorithm: 'katago_ppo' } }),
+  })
   await tick()
   expect(document.querySelector('.status-bar h1').textContent).toBe('Keisei')
-  expect(document.querySelector('.run-details').textContent).toContain('Musashi')
+  const header = document.querySelector('.status-bar')
+  expect(header.querySelector('details')).toBeNull()
+  expect(header.textContent).toContain('Epoch target reached')
+  const info = header.querySelector('[aria-label="Run details"]')
+  expect(info.textContent).toContain('Musashi')
+  expect(info.textContent).toContain('KataGo PPO')
+  expect(info.textContent).toContain('Games played320')
+  expect(info.textContent).toContain('Boards64')
   expect(document.querySelector('.player-panel').textContent).toContain('Musashi')
 })
 
@@ -104,7 +114,7 @@ it('places player identity and board before the selector and metrics in reading 
   expect(player.compareDocumentPosition(board) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(board.compareDocumentPosition(selector) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(selector.compareDocumentPosition(metricsPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect([...document.querySelectorAll('.player-details, .run-details, .metrics-panel, .compact-games')].every(details => !details.open)).toBe(true)
+  expect([...document.querySelectorAll('.player-details, .metrics-panel, .compact-games')].every(details => !details.open)).toBe(true)
   const playerDetails = player.querySelector('details')
   playerDetails.open = true
   metricsPanel.open = true

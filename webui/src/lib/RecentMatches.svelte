@@ -158,7 +158,6 @@
 
   .feed {
     overflow-y: auto;
-    overflow-x: auto;
     min-height: 0;
     flex: 1;
     display: flex;
@@ -188,9 +187,7 @@
     padding: 5px 8px;
     border-radius: 4px;
     font-size: 12px;
-    /* Let the row expand to its content so .feed's overflow-x: auto activates
-       when names + score won't fit in the column width. */
-    min-width: max-content;
+    flex: none;
   }
 
   .match-item:hover {
@@ -199,13 +196,14 @@
 
   .match-top {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
   }
 
   .name {
     color: var(--text-secondary);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .name.winner {
@@ -267,6 +265,7 @@
     font-size: 12px;
     color: var(--text-muted);
     display: flex;
+    flex-wrap: wrap;
     gap: 4px;
     padding-left: 2px;
   }

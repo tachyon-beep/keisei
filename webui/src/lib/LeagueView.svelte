@@ -93,17 +93,17 @@
       </div>
       <div class="stat-card stat-trio">
         <div class="trio-item">
-          <span class="stat-value">{worker?.completed_rounds ?? stats.totalRounds ?? '—'}</span>
+          <span class="stat-value">{(worker?.completed_rounds ?? stats.totalRounds)?.toLocaleString() ?? '—'}</span>
           <span class="stat-label">{worker ? 'Completed rounds' : 'Rounds'}</span>
         </div>
         <span class="trio-sep" aria-hidden="true"></span>
         <div class="trio-item">
-          <span class="stat-value">{stats.totalMatches ?? '—'}</span>
+          <span class="stat-value">{stats.totalMatches?.toLocaleString() ?? '—'}</span>
           <span class="stat-label">Matches</span>
         </div>
         <span class="trio-sep" aria-hidden="true"></span>
         <div class="trio-item">
-          <span class="stat-value">{stats.totalGames ?? '—'}</span>
+          <span class="stat-value">{stats.totalGames?.toLocaleString() ?? '—'}</span>
           <span class="stat-label">Games</span>
         </div>
       </div>
@@ -257,7 +257,6 @@
   }
 
   .stat-card.highlight {
-    flex: 1.5;
     border-color: var(--accent-gold);
     background: rgba(200, 150, 46, 0.06);
   }
@@ -293,6 +292,9 @@
   }
 
   .stat-trio {
+    flex-grow: 1.6;
+    min-width: 280px;
+    text-align: center;
     flex-direction: row;
     justify-content: center;
     gap: 0;
@@ -314,12 +316,10 @@
     background: var(--border);
   }
 
-  /* --- Main grid: 2 columns, 2 rows. The 21×21 head-to-head matrix needs
-     more horizontal room than the 11-column leaderboard, so the right column
-     gets the larger share. --- */
+  /* Allow for the full leaderboard plus its card padding before sharing extra space. */
   .league-grid {
     display: grid;
-    grid-template-columns: 2fr 3fr;
+    grid-template-columns: minmax(680px, 2fr) minmax(0, 3fr);
     grid-template-rows: auto auto;
     gap: 12px;
     min-height: 0;
@@ -437,6 +437,7 @@
   .recent-matches-wrapper,
   .event-log-wrapper {
     min-height: 0;
+    max-height: clamp(320px, 54vh, 560px);
     overflow: hidden;
     display: flex;
     flex-direction: column;

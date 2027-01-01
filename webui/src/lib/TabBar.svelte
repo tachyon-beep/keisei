@@ -67,7 +67,6 @@
 <style>
   nav { display:flex; flex-wrap:wrap; gap:4px; align-items:center; min-width:0; }
   .preferences { display:flex; gap:4px; }
-  @media(max-width:480px) { button { padding:8px 8px; font-size:12px; } }
   .tab-bar {
     display: flex;
     flex-wrap: wrap;
@@ -118,6 +117,11 @@
     border-color: var(--tab-active-border);
     color: var(--tab-active-border);
     background: var(--tab-active-bg);
+  }
+
+  @media (max-width: 480px) {
+    nav { justify-content: space-between; }
+    .tab-bar button { padding: 6px; font-size: 12px; }
   }
 
   @media (prefers-reduced-motion: reduce) {
