@@ -11,7 +11,6 @@
   $: epoch = $trainingState?.current_epoch || 0
   $: step = $trainingState?.current_step || 0
   $: alive = $trainingAlive
-  $: displayName = $trainingState?.display_name || 'Player'
   $: modelArch = $trainingState?.model_arch || ''
   $: stats = $trainingState?.system_stats || {}
   $: gpus = stats.gpus || []
@@ -55,13 +54,14 @@
 <header class="status-bar">
   <div class="identity">
     <img src="/favicon.svg" alt="" class="app-icon" aria-hidden="true" />
-    <h1>{displayName !== 'Player' ? displayName : 'Keisei'}</h1>
+    <h1>Keisei</h1>
     <span class="phase-badge" class:stale={!alive}>{indicator.text}</span>
     <span class="epoch">Epoch {epoch.toLocaleString()}{#if totalEpochs} / {totalEpochs.toLocaleString()}{/if}</span>
     <span class="connection">{$connectionState}</span>
     <details class="run-details">
       <summary>Run details</summary>
       <dl>
+        <dt>Learner</dt><dd>{$trainingState?.display_name || 'Unavailable'}</dd>
         <dt>Architecture</dt><dd>{modelArch || 'Unavailable'}</dd>
         <dt>Phase</dt><dd>{phase || status}</dd>
         <dt>Step</dt><dd>{step.toLocaleString()}</dd>
@@ -90,7 +90,7 @@
   .status-bar { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 16px; align-items:center; padding:8px 12px; background:var(--bg-secondary); border-bottom:1px solid var(--border); }
   .identity { display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-width:0; }
   .app-icon { width:24px; height:24px; }
-  h1 { font:600 16px Georgia,serif; overflow-wrap:anywhere; max-width:32ch; }
+  h1 { font:600 16px Georgia,serif; }
   .phase-badge,.epoch,.connection { font-size:12px; color:var(--accent-teal); }
   .stale { color:var(--accent-gold); }
   .connection { color:var(--text-secondary); }
@@ -102,5 +102,5 @@
   p { font-size:12px; padding:8px; white-space:pre-line; }
   .connecting-banner,.reconnect-banner { padding:6px 12px; font-size:13px; text-align:center; color:var(--accent-teal); background:var(--bg-secondary); border-bottom:1px solid currentColor; }
   .reconnect-banner { color:var(--danger); }
-  @media(max-width:600px) { .status-bar { padding:4px 8px; } .identity { gap:4px 8px; } h1 { max-width:22ch; font-size:14px; } }
+  @media(max-width:600px) { .status-bar { padding:4px 8px; } .identity { gap:4px 8px; } h1 { font-size:14px; } }
 </style>

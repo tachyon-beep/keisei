@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently dropping work.
 
 ### Fixed
+- The dashboard banner always shows **Keisei**. The learner's name appears in the player card and Run details.
+- Tournament workers allow more time to open a busy dashboard database at startup without slowing routine display updates.
 - League training adapts opponent selection to completed learner games. Frontier reviews now use consecutive top-ranked epochs, avoid duplicate promotions and run every 10 epochs by default.
 - Replaying training after a checkpoint restore replaces stale metrics for those epochs instead of counting them twice.
 - Busy league databases no longer stall rollouts for live boards and heartbeats.

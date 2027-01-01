@@ -38,6 +38,17 @@ beforeEach(() => {
 })
 afterEach(() => { component.$destroy(); document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
+it('keeps the Keisei banner when a named learner connects', async () => {
+  trainingState.set(null)
+  await tick()
+  expect(document.querySelector('.status-bar h1').textContent).toBe('Keisei')
+  trainingState.set({ learner_entry_id: 2, display_name: 'Musashi' })
+  await tick()
+  expect(document.querySelector('.status-bar h1').textContent).toBe('Keisei')
+  expect(document.querySelector('.run-details').textContent).toContain('Musashi')
+  expect(document.querySelector('.player-panel').textContent).toContain('Musashi')
+})
+
 it('shows the learner perspective and excludes unrelated recent matches', async () => {
   await tick()
   const card = document.querySelector('.player-panel')
