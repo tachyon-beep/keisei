@@ -14,8 +14,9 @@ import torch
 
 from keisei.config import AppConfig, DisplayConfig, LeagueConfig, ModelConfig, TrainingConfig
 from keisei.db import read_game_snapshots, read_training_state, write_game_snapshots
-from keisei.training.katago_loop import KataGoTrainingLoop, _LearnerMatchups
+from keisei.training.katago_loop import KataGoTrainingLoop
 from keisei.training.opponent_store import Role
+from keisei.training.rollout_opponents import _LearnerMatchups
 from tests.test_katago_loop import _make_mock_katago_vecenv
 
 pytestmark = pytest.mark.integration
@@ -240,14 +241,17 @@ class TestLeagueIntegration:
         entries = loop.store.list_entries()
         assert len(entries) >= 3  # bootstrap + 2 periodic
 
-    def test_opponent_loaded_each_epoch(self, katago_config, tmp_path):
-        """A frozen opponent model should be loaded for each epoch."""
+    def test_frozen_opponent_unchanged_across_updates(self, katago_config, tmp_path):
         mock_env = _make_mock_katago_vecenv(num_envs=2)
         katago_config = _with_league(katago_config, tmp_path, snapshot_interval=5)
         loop = KataGoTrainingLoop(katago_config, vecenv=mock_env)
+        entry = loop.store.list_entries()[0]
+        frozen = loop.store.load_opponent_cached(entry, device=str(loop.device), max_cached=4)
+        before = {k: v.clone() for k, v in frozen.state_dict().items()}
         loop.run(num_epochs=2, steps_per_epoch=2)
-        assert loop._current_opponent is not None
-        assert not loop._current_opponent.training
+        assert not frozen.training
+        for key, value in frozen.state_dict().items():
+            torch.testing.assert_close(value, before[key], rtol=0, atol=0)
 
     def test_run_with_split_merge_active(self, katago_config, tmp_path):
         """Run 1 epoch with alternate_players=True — exercises split-merge buffer path."""
@@ -366,8 +370,9 @@ def test_mixed_game_endings_share_a_denominator_and_persist_diagnostics(katago_c
     assert 0 <= row["clip_fraction"] <= 1
 
 
-def test_worker_telemetry_lock_does_not_drop_a_tournament_round(katago_config):
-    league = LeagueConfig(tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=1)
+@pytest.mark.parametrize("policy", ["league", "self_play", "hybrid"])
+def test_worker_telemetry_lock_does_not_drop_a_tournament_round(katago_config, policy):
+    league = LeagueConfig(opponent_policy=policy, tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=1)
     config = dataclasses.replace(katago_config, league=league)
     loop = KataGoTrainingLoop(config, vecenv=_make_mock_katago_vecenv())
     with patch("keisei.db.tournament_queue.get_worker_health", side_effect=sqlite3.OperationalError("database is locked")):
@@ -377,12 +382,13 @@ def test_worker_telemetry_lock_does_not_drop_a_tournament_round(katago_config):
         assert rounds == [(1,)]  # The second rotation admits the third player, making the first round eligible.
 
 
+@pytest.mark.parametrize("policy", ["league", "stable", "self_play", "hybrid"])
 @pytest.mark.parametrize("seat_interval", [2, 5])
-def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(katago_config, seat_interval):
+def test_sidecar_benchmark_uses_completed_epoch_even_when_regular_queue_is_full(katago_config, seat_interval, policy):
     from keisei.config import GauntletConfig, HistoricalLibraryConfig
 
     league = LeagueConfig(
-        tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=seat_interval,
+        opponent_policy=policy, tournament_enabled=True, tournament_mode="sidecar", epochs_per_seat=seat_interval,
         snapshot_interval=10, color_randomization=False, dispatcher_max_queue_depth=1,
         history=HistoricalLibraryConfig(min_epoch_for_selection=1, refresh_interval_epochs=2),
         gauntlet=GauntletConfig(interval_epochs=2),

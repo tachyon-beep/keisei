@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -100,6 +102,46 @@ def compute_gae(
         return advantages
 
 
+def _padded_bootstrap_and_decay(
+    values: torch.Tensor, next_values: torch.Tensor, lengths: torch.Tensor,
+    gamma: float, lam: float, next_value_override: torch.Tensor | None,
+    trace_dones: torch.Tensor, trace_sign: float, self_play: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build discounted, mover-relative bootstraps and signed trace factors."""
+    bootstrap = torch.empty_like(values)
+    if self_play is None:
+        bootstrap[:-1] = values[1:]
+    else:
+        if self_play.shape != values.shape or self_play.dtype != torch.bool:
+            raise ValueError("self_play must be a boolean mask matching the padded values")
+        # Only the shifted values are in the next mover's frame. Last-step
+        # bootstraps and explicit overrides below are already signed.
+        torch.neg(values[1:], out=bootstrap[:-1])
+        torch.where(self_play[:-1], bootstrap[:-1], values[1:], out=bootstrap[:-1])
+
+    bootstrap[-1].zero_()
+    last = (lengths.to(device=values.device, dtype=torch.long) - 1).clamp_min_(0).unsqueeze(0)
+    bootstrap.scatter_(0, last, next_values.to(values).unsqueeze(0))
+    if next_value_override is not None:
+        override = next_value_override.to(values)
+        torch.where(override.isnan(), bootstrap, override, out=bootstrap)
+
+    decay = torch.empty_like(values)
+    if self_play is None:
+        bootstrap.mul_(gamma)
+        decay.fill_(gamma * lam * trace_sign)
+    else:
+        # One historical learner turn spans two alternating self-play plies.
+        # Reuse the decay workspace for the per-transition discount.
+        ply_gamma = math.sqrt(gamma)
+        decay.fill_(gamma).masked_fill_(self_play, ply_gamma)
+        bootstrap.mul_(decay)
+        decay.fill_(gamma * lam * trace_sign).masked_fill_(self_play, -ply_gamma * math.sqrt(lam))
+    decay.masked_fill_(trace_dones.bool(), 0.0)
+    decay.scatter_(0, last, 0.0)  # A shorter sequence must not trace into padding.
+    return bootstrap, decay
+
+
 def compute_gae_padded(
     rewards: torch.Tensor,
     values: torch.Tensor,
@@ -111,6 +153,7 @@ def compute_gae_padded(
     next_value_override: torch.Tensor | None = None,
     trace_dones: torch.Tensor | None = None,
     trace_sign: float = 1.0,
+    self_play: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute GAE for multiple envs with variable-length episodes via padding.
 
@@ -132,6 +175,9 @@ def compute_gae_padded(
             Defaults to terminated for trajectories without truncation.
         trace_sign: -1 for alternating-player trajectories, +1 for one perspective.
             Bootstrap overrides must already use the current transition's perspective.
+        self_play: Boolean mask for alternating single plies in a league
+            rollout. These use sqrt(gamma), sqrt(lam), and a negative trace.
+            Only interior shifted values are negated, not overrides or next_values.
         next_value_override: optional (T_max, N) per-cell bootstrap override.
             Finite cells replace ``next_vals[t, i]`` for that cell — including
             the env's last valid step (overriding ``next_values[i]``). NaN cells
@@ -154,33 +200,13 @@ def compute_gae_padded(
         advantages = torch.zeros_like(rewards)
         last_gae = torch.zeros_like(next_values)
 
-        # Build a (T_max, N) tensor of the correct next_val for each (t, env):
-        # - at the env's actual last valid step (t == lengths[i]-1), use next_values[i]
-        # - elsewhere within valid range, use values[t+1]
-        # - padding positions have terminated=1 so not_done=0 and the value doesn't matter
-        next_vals = torch.zeros_like(rewards)
-        next_vals[:-1] = values[1:]          # default: shift values by 1
-        next_vals[-1] = next_values          # last row bootstrap (for T_max-length envs)
-
-        # For envs shorter than T_max, override their last valid step with next_values[i]
-        # lengths[i]-1 is the index of the last valid timestep for env i
-        last_step_idx = (lengths - 1).clamp(min=0)  # (N,) indices, shape guard
-        # Batch-convert to CPU once instead of N .item() calls (avoids N GPU syncs)
-        last_step_np = last_step_idx.cpu().numpy().astype(int)
-        for i in range(N):
-            next_vals[last_step_np[i], i] = next_values[i]
-
-        # Apply per-cell override last so it wins over both the values-shift
-        # default and the last-valid-step next_values stamp.
-        if next_value_override is not None:
-            override = next_value_override.to(dtype=compute_dtype)
-            override_mask = ~torch.isnan(override)
-            next_vals = torch.where(override_mask, override, next_vals)
-
+        bootstrap, decay = _padded_bootstrap_and_decay(
+            values, next_values, lengths, gamma, lam, next_value_override, trace_dones, trace_sign, self_play,
+        )
         for t in reversed(range(T_max)):
             not_done = 1.0 - terminated[t].float()
-            delta = rewards[t] + gamma * next_vals[t] * not_done - values[t]
-            last_gae = delta + gamma * lam * trace_sign * (1.0 - trace_dones[t].float()) * last_gae
+            delta = rewards[t] + bootstrap[t] * not_done - values[t]
+            last_gae = delta + decay[t] * last_gae
             advantages[t] = last_gae
 
         return advantages
@@ -278,6 +304,7 @@ def compute_gae_padded_gpu(
     next_value_override: torch.Tensor | None = None,
     trace_dones: torch.Tensor | None = None,
     trace_sign: float = 1.0,
+    self_play: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """GPU GAE for variable-length per-env sequences via padding.
 
@@ -285,8 +312,7 @@ def compute_gae_padded_gpu(
     input device (typically CUDA). Padding positions must have terminated=1.0
     so that not_done=0 zeroes out GAE propagation through padding.
 
-    The lengths tensor stays on CPU (used only for the next_vals override loop,
-    which is O(N) scalar assignments — cheaper than a GPU kernel launch).
+    Lengths may be supplied on CPU; last-step values are scattered on device.
 
     Args:
         rewards: (T_max, N) padded rewards, on target device
@@ -301,6 +327,7 @@ def compute_gae_padded_gpu(
             Defaults to terminated for trajectories without truncation.
         trace_sign: -1 for alternating-player trajectories, +1 for one perspective.
             Bootstrap overrides must already use the current transition's perspective.
+        self_play: Boolean mask of alternating single plies as in compute_gae_padded.
         next_value_override: optional (T_max, N) per-cell bootstrap override.
             Finite cells replace ``next_vals[t, i]`` for that cell — including
             the env's last valid step. NaN cells fall back to the default.
@@ -324,27 +351,11 @@ def compute_gae_padded_gpu(
         rewards = rewards.to(dtype=compute_dtype)
         device = rewards.device
 
-        # Build next_vals: shift values by 1, override last valid step per env
-        next_vals = torch.zeros_like(rewards)
-        next_vals[:-1] = values[1:]
-        next_vals[-1] = next_values
-
-        # Override each env's last valid step with its bootstrap value.
-        # This is O(N) scalar writes — negligible vs the T_max backward scan.
-        last_step_idx = (lengths - 1).clamp(min=0).cpu().numpy().astype(int)
-        for i in range(N):
-            next_vals[last_step_idx[i], i] = next_values[i]
-
-        # Apply per-cell override last so it wins over both shift default and
-        # last-valid-step next_values stamp.
-        if next_value_override is not None:
-            override = next_value_override.to(dtype=compute_dtype, device=device)
-            override_mask = ~torch.isnan(override)
-            next_vals = torch.where(override_mask, override, next_vals)
-
+        bootstrap, decay = _padded_bootstrap_and_decay(
+            values, next_values, lengths, gamma, lam, next_value_override, trace_dones, trace_sign, self_play,
+        )
         not_done = 1.0 - terminated.float()
-        delta = rewards + gamma * next_vals * not_done - values
-        decay = gamma * lam * trace_sign * (1.0 - trace_dones.float())
+        delta = rewards + bootstrap * not_done - values
 
         # Sequential backward scan — each step is a fused GPU kernel over N envs.
         advantages = torch.empty_like(rewards)

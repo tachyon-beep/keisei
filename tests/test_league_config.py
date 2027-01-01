@@ -73,6 +73,24 @@ def test_load_config_with_league(tmp_path):
     assert config.league.elo_floor == 500
 
 
+@pytest.mark.parametrize("policy", ["league", "stable", "self_play", "hybrid"])
+def test_training_policy_keeps_league_enabled(tmp_path, policy):
+    path = tmp_path / "league.toml"
+    path.write_text(LEAGUE_TOML.replace("[league]", f'[league]\nopponent_policy = "{policy}"'))
+    config = load_config(path)
+    assert config.league.opponent_policy == policy
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"opponent_policy": "unknown"},
+    {"opponent_policy": "hybrid", "per_env_opponents": False},
+    {"opponent_policy": "hybrid", "opponents_per_epoch": 1},
+])
+def test_rejects_unrepresentable_training_policy(kwargs):
+    with pytest.raises(ValueError, match="opponent_policy|hybrid"):
+        LeagueConfig(**kwargs)
+
+
 def test_load_config_with_demonstrator(tmp_path):
     toml_file = tmp_path / "demo.toml"
     toml_file.write_text(LEAGUE_TOML)

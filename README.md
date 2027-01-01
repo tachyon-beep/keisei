@@ -284,13 +284,52 @@ its own model cache. Multiple workers require `tournament_mode = "sidecar"`,
 Other configs default to one worker. Keep `envs_per_match` at or below the
 number of games per pairing to avoid idle lanes.
 
-The learner halves a tier's sampling weight when its terminal win rate
-exceeds `[league.scheduler].challenge_threshold` (default 70%). The window
+`[league].opponent_policy` controls practice games without changing the
+snapshot schedule, rated tournaments or historical benchmarks:
+
+| Policy | Practice opponent |
+| --- | --- |
+| `league` (default) | Sample from the league at each rollout boundary and game reset. A game can change opponents mid-play. |
+| `stable` | Same league sampling, but keep the exact opponent weights until the game ends. |
+| `self_play` | The current policy plays both colors. Every ply contributes a policy decision. |
+| `hybrid` | Each new game has a 70% chance of direct self-play, 20% of a recent frozen snapshot and 10% of the highest-rated frozen Frontier player. Historical opponents stay fixed for the game. |
+
+Hybrid requires `per_env_opponents = true` and `opponents_per_epoch >= 2`.
+Until a historical tier is available its share goes to direct play. These
+probabilities describe game starts, not training rows. Stable and hybrid
+may retain more than `opponents_per_epoch` models while older games finish.
+Only games against frozen opponents contribute to the learner win/loss rates.
+In league training `gamma` and `gae_lambda` apply per learner turn (two
+plies); direct play uses their square roots per ply. With no `[league]`
+section, the original per-ply settings still apply.
+
+In `league` and `stable`, the learner halves a tier's sampling weight when
+its terminal win rate exceeds `[league.scheduler].challenge_threshold` (default 70%). The window
 holds the latest 100 results per tier by default and survives checkpoints.
 Draws count as non-wins. Truncations, mixed-tier games and bootstrap self-play
 do not count. Training logs report these outcomes separately from rated play.
 Frontier eligibility is checked every epoch; reviews default to every 10
 epochs. A restart begins a new consecutive top-three streak.
+
+To compare practice policies after a Musashi ply pilot, use the same
+completed, drained epoch-1000 source TOML and a fresh output directory.
+Preparation copies four independent leagues; it does not start training.
+
+```bash
+uv run python -m scripts.ply_trial "$NEW_ROOT" --prepare-from "$SOURCE_TOML" \
+    --opponent-policies --after-ply "$PLY_ROOT"
+uv run python -m scripts.ply_trial "$NEW_ROOT"
+uv run python -m scripts.ply_report "$NEW_ROOT"
+```
+
+The run command refuses to start until the specified ply pilot finishes
+training and evaluation. Each policy trains for 100 epochs at 512 plies on
+one GPU, sequentially. `report.json` compares all four final checkpoints
+and the starting weights against epochs 400, 800 and 1000 on the same 100
+openings, playing both colors. Compare score changes against the league
+control and gains since the start per recorded GPU training hour alongside
+label coverage, truncations and tournament backlog. Intervals describe
+opening variation, not training-seed variation. No arm is promoted automatically.
 
 For a late-stage learning-rate trial, use a **separate run directory** and
 the same starting checkpoint and training budget as the control. Under

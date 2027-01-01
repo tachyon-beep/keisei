@@ -1,7 +1,7 @@
 """Offline paired checkpoint benchmark. Emit JSON; never update the league.
 
 Each opening is a block spanning both colours, all frozen references, all
-candidates and both true engine caps. Channel 43 is ply / cap: the longer
+candidates and requested engine caps. Channel 43 is ply / cap: the longer
 run's live positions are NOT continuations of the short run's truncations.
 """
 
@@ -169,16 +169,18 @@ def _estimate(values: NDArray[np.float64], *, delta: bool = False) -> dict[str, 
 
 def run_benchmark(
     candidates: list[Path], references: list[Path], *, config: Path | None = None,
-    openings: int = 100, opening_plies: int = 8, short_ply: int = 512, long_ply: int = 768, seed: int = 0,
-    include_fixed_scale: bool = False,
+    openings: int = 100, opening_plies: int = 8, short_ply: int = 512, long_ply: int | None = 768, seed: int = 0,
+    include_fixed_scale: bool = False, initial: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare fixed policies on CPU. The first candidate is the paired baseline."""
+    """The first candidate remains the paired control even with a separate starting checkpoint."""
     if not candidates or not references:
         raise ValueError("Specify at least one candidate and one reference")
     if openings < 1 or seed < 0:
         raise ValueError("openings must be positive and seed nonnegative")
-    if not 1 <= opening_plies < short_ply < long_ply <= 65535:
-        raise ValueError("Require 1 <= opening_plies < short_ply < long_ply <= 65535")
+    if not 1 <= opening_plies < short_ply <= 65535 or (long_ply is not None and not short_ply < long_ply <= 65535):
+        raise ValueError("Require 1 <= opening_plies < short_ply [< long_ply] <= 65535")
+    if include_fixed_scale and long_ply is None:
+        raise ValueError("Fixed-scale comparison requires a long horizon")
 
     models: dict[str, Any] = {}
 
@@ -189,13 +191,17 @@ def run_benchmark(
 
     panel = [load(path) for path in references]
     prefixes = _openings(openings, opening_plies, short_ply, seed)
-    conditions = [("short", short_ply, short_ply), ("long", long_ply, long_ply)]
-    if include_fixed_scale:
-        conditions.append(("long_fixed", long_ply, short_ply))
+    conditions = [("short", short_ply, short_ply)]
+    if long_ply is not None:
+        conditions.append(("long", long_ply, long_ply))
+        if include_fixed_scale:
+            conditions.append(("long_fixed", long_ply, short_ply))
     baseline: dict[str, NDArray[np.float64]] = {}
+    initial_scores: dict[str, NDArray[np.float64]] = {}
+    initial_result = None
     results = []
-    for path in candidates:
-        candidate = load(path)
+    for path in ([initial, *candidates] if initial is not None else candidates):
+        candidate = panel[references.index(path)] if path in references else load(path)
         report: dict[str, Any] = {"candidate": str(path)}
         scores: dict[str, NDArray[np.float64]] = {}
         for name, cap, scale in conditions:
@@ -211,11 +217,17 @@ def run_benchmark(
                             "score": _estimate(scores[name]), "records": [vars(g) for g in games]}
             if baseline:
                 report[name]["score_minus_first"] = _estimate(scores[name] - baseline[name], delta=True)
+            if initial_scores:
+                report[name]["score_minus_initial"] = _estimate(scores[name] - initial_scores[name], delta=True)
             if cap == long_ply:
                 report[name]["live_at_short"] = _conversion(games)
         if include_fixed_scale:
             report["long_fixed_minus_short_score"] = _estimate(scores["long_fixed"] - scores["short"], delta=True)
-        report["long_minus_short_score"] = _estimate(scores["long"] - scores["short"], delta=True)
+        if long_ply is not None:
+            report["long_minus_short_score"] = _estimate(scores["long"] - scores["short"], delta=True)
+        if initial is not None and initial_result is None:
+            initial_result, initial_scores = report, scores
+            continue
         if not baseline:
             baseline = scores
         results.append(report)
@@ -229,20 +241,23 @@ def run_benchmark(
                     "live_at_short follows the respective long run. Material is candidate-relative.",
         "statistics": "Draws and truncations each score 0.5. Average colours and references per opening before paired differences. "
                       "Exploratory normal 95% intervals across openings, not training runs; null if no variation or one opening.",
-        "prefixes": prefixes, "results": results,
+        "prefixes": prefixes, "results": results, **({"initial": initial_result} if initial_result is not None else {}),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", dest="candidates", action="append", type=Path, required=True, help="Repeat; first is baseline")
+    parser.add_argument("--initial", type=Path, help="Also measure paired gains from this starting checkpoint")
     parser.add_argument("--reference", dest="references", action="append", type=Path, required=True, help="Repeat for a panel")
     parser.add_argument("--config", "--config-model", type=Path,
                         help="Shared training TOML for legacy weights; otherwise use checkpoint metadata")
     parser.add_argument("--openings", type=int, default=100)
     parser.add_argument("--opening-plies", type=int, default=8)
     parser.add_argument("--short-ply", type=int, default=512)
-    parser.add_argument("--long-ply", type=int, default=768)
+    horizon = parser.add_mutually_exclusive_group()
+    horizon.add_argument("--long-ply", type=int, default=768)
+    horizon.add_argument("--short-only", dest="long_ply", action="store_const", const=None, help="Play only the short condition")
     parser.add_argument("--include-fixed-scale", action="store_true", help="Also play long games with the short move-count scale")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=int, default=1, help="PyTorch CPU threads")

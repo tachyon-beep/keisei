@@ -48,6 +48,33 @@ def test_truncation_bootstraps_without_new_game_advantage(function):
     assert torch.allclose(_gae(function, truncated=True), torch.tensor([0.495, 1.0]))
 
 
+@pytest.mark.parametrize("function", [compute_gae_padded, compute_gae_padded_gpu])
+def test_mixed_league_credit_at_resets_and_ragged_ends(function):
+    # Column 0: historical win, a truncated direct game, then historical again.
+    # Column 1 ends mid-self-play before the padded horizon; column 2 truncates
+    # on its last row. Nonzero padding makes an accidental extra trace visible.
+    rewards = torch.tensor([[0.2, 0., 0.], [1., 0.25, 9.], [0., 9., 9.], [0., 9., 9.], [0.25, 9., 9.]])
+    values = torch.tensor([[0.1, 0.25, 0.], [0.5, 0.5, 0.], [0.1, 0., 0.], [0.25, 0., 0.], [0.5, 0., 0.]])
+    lengths = torch.tensor([5, 2, 1])
+    terminated = torch.arange(5)[:, None] >= lengths
+    terminated[1, 0] = True
+    dones = terminated.clone()
+    dones[3, 0] = dones[0, 2] = True
+    override = torch.full_like(values, float("nan"))
+    override[3, 0], override[0, 2] = -0.75, -0.25
+    direct = torch.zeros_like(terminated)
+    direct[2:4, 0] = direct[:2, 1] = direct[0, 2] = True
+
+    advantages = function(
+        rewards, values, terminated, torch.tensor([0.625, -0.5, -0.5]), lengths,
+        gamma=0.64, lam=0.25, next_value_override=override, trace_dones=dones, self_play=direct,
+    )
+    # History bootstraps at +.64 and traces at +.16; direct plies use -.8 and -.4.
+    torch.testing.assert_close(advantages[:, 0], torch.tensor([0.5, 0.5, 0.04, -0.85, 0.15]))
+    torch.testing.assert_close(advantages[:2, 1], torch.tensor([-0.39, -0.65]))
+    assert advantages[0, 2].item() == pytest.approx(-0.2)
+
+
 def test_bf16_collection_logs_actual_behavior_probability():
     model = _model()
     with torch.no_grad():
@@ -90,13 +117,13 @@ def test_update_uses_same_policy_before_first_optimizer_step(monkeypatch, compil
     assert model.policy_conv2.weight.grad.abs().sum() > 0
 
 
-def _add(buffer, *, env_ids=None, override=None, values=None):
+def _add(buffer, *, env_ids=None, override=None, values=None, self_play=None, done=False):
     buffer.add(
         torch.zeros(1, 1), torch.zeros(1, dtype=torch.long), torch.zeros(1),
         torch.zeros(1) if values is None else values, torch.zeros(1),
-        torch.zeros(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool),
+        torch.tensor([done]), torch.tensor([done]),
         torch.ones(1, 2, dtype=torch.bool), torch.full((1,), -1), torch.zeros(1),
-        env_ids=env_ids, next_value_override=override,
+        env_ids=env_ids, next_value_override=override, self_play=self_play,
     )
 
 
@@ -118,6 +145,29 @@ def test_buffer_reused_late_override_survives():
     override = buffer.flatten()['next_value_override']
     assert torch.isnan(override[0])
     assert override[1].item() == pytest.approx(0.3)
+
+
+def test_self_play_rows_survive_growth_and_late_reuse():
+    buffer = KataGoRolloutBuffer(1, (1,), 2)
+    ids = torch.tensor([0])
+    direct = torch.tensor([True])
+    for _ in range(600):
+        _add(buffer, env_ids=ids, self_play=direct)
+    assert buffer.flatten()["self_play"].all()
+
+    buffer.clear()
+    _add(buffer, env_ids=ids, done=True)
+    assert "self_play" not in buffer.flatten()
+    _add(buffer, env_ids=ids, self_play=direct, done=True)
+    _add(buffer, env_ids=ids)
+    assert buffer.flatten()["self_play"].tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize("mask", [torch.tensor(True), torch.tensor([1.0])])
+def test_buffer_rejects_invalid_self_play_mask(mask):
+    buffer = KataGoRolloutBuffer(1, (1,), 2)
+    with pytest.raises(ValueError, match="self_play"):
+        _add(buffer, env_ids=torch.tensor([0]), self_play=mask)
 
 
 def test_buffer_rejects_broadcasted_values():

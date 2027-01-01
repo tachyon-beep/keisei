@@ -426,12 +426,8 @@ class LeagueConfig:
     elo_floor: float = 500.0
     color_randomization: bool = True
     per_env_opponents: bool = True
-    # How many distinct opponents to draw from the pool at the start of each
-    # epoch when per_env_opponents is enabled. Training's per-step rollout
-    # cost is O(opponents_per_epoch), NOT O(len(pool)) — this decouples
-    # training speed from pool size (tournament growing the pool no longer
-    # slows the training loop). Opponent diversity comes from resampling K
-    # across epochs rather than fanning out within a single epoch.
+    # New-game cohort size. Stable and hybrid also retain any older weights
+    # still playing an unfinished game.
     opponents_per_epoch: int = 4
     opponent_device: str | None = None
     tournament_enabled: bool = False
@@ -456,6 +452,8 @@ class LeagueConfig:
     tournament_workers: int = 1
     dispatcher_max_queue_depth: int = 400
     max_staleness_epochs: int = 50
+    # Independent of rated tournaments and historical evaluation.
+    opponent_policy: str = "league"
 
     def __post_init__(self) -> None:
         # These validate LeagueConfig's OWN scalar fields — none overlap with
@@ -498,6 +496,10 @@ class LeagueConfig:
             raise ValueError(
                 f"opponents_per_epoch must be >= 1, got {self.opponents_per_epoch}"
             )
+        if self.opponent_policy not in ("league", "stable", "self_play", "hybrid"):
+            raise ValueError("league.opponent_policy must be 'league', 'stable', 'self_play' or 'hybrid'")
+        if self.opponent_policy == "hybrid" and (not self.per_env_opponents or self.opponents_per_epoch < 2):
+            raise ValueError("hybrid requires per_env_opponents and opponents_per_epoch >= 2 for recent and frontier")
         if self.tournament_mode not in ("in_process", "sidecar"):
             raise ValueError(
                 f"tournament_mode must be 'in_process' or 'sidecar', "

@@ -164,7 +164,9 @@ class KataGoRolloutBuffer:
         self._step_count = 0
         self._storage: dict[str, torch.Tensor] = {}
         self._has_env_ids = False
+        self._has_self_play = False
         self.alternating_perspective = False
+        self.match_league_horizon = False
         # next_value_override is a per-transition bootstrap V passed through
         # to GAE. Default-NaN cells fall back to the values[t+1] shift; finite
         # cells inject a caller-supplied bootstrap (e.g. V(terminal_observation)
@@ -194,6 +196,8 @@ class KataGoRolloutBuffer:
         }
         if self._has_env_ids:
             new_storage["env_ids"] = torch.empty(new_cap, dtype=torch.long)
+        if self._has_self_play:
+            new_storage["self_play"] = torch.empty(new_cap, dtype=torch.bool)
         if self._has_next_value_override:
             # NaN sentinel — GAE falls back to values[t+1] for any cell
             # the rollout did not explicitly populate.
@@ -219,8 +223,10 @@ class KataGoRolloutBuffer:
         self._write_offset = 0
         self._step_count = 0
         self._has_env_ids = False
+        self._has_self_play = False
         self._has_next_value_override = False
         self.alternating_perspective = False
+        self.match_league_horizon = False
         # Keep storage allocated for reuse — just reset the write head.
         # This avoids re-allocation every epoch.
 
@@ -238,6 +244,7 @@ class KataGoRolloutBuffer:
         score_targets: torch.Tensor,
         env_ids: torch.Tensor | None = None,
         next_value_override: torch.Tensor | None = None,
+        self_play: torch.Tensor | None = None,
     ) -> None:
         """Add a timestep to the buffer.
 
@@ -252,6 +259,9 @@ class KataGoRolloutBuffer:
                 shift behavior); finite values inject the correct bootstrap
                 where the default is wrong (e.g. V(terminal_observation) at
                 truncation, with auto-reset).
+            self_play: Boolean mask for split-merge rows that record every ply,
+                rather than one learner turn per two plies. Omitted rows are
+                historical. Bootstrap overrides must already be mover-relative.
         """
         if obs.ndim != len(self.obs_shape) + 1 or obs.shape[0] == 0:
             raise ValueError("observations must have a nonempty batch dimension")
@@ -268,6 +278,10 @@ class KataGoRolloutBuffer:
             fields["env_ids"] = (env_ids, (n,))
         if next_value_override is not None:
             fields["next_value_override"] = (next_value_override, (n,))
+        if self_play is not None:
+            if env_ids is None or self_play.dtype != torch.bool:
+                raise ValueError("self_play requires env_ids and a boolean mask")
+            fields["self_play"] = (self_play, (n,))
         for name, (tensor, expected_shape) in fields.items():
             if tuple(tensor.shape) != expected_shape:
                 raise ValueError(f"{name} has shape {tuple(tensor.shape)}, expected {expected_shape}")
@@ -352,6 +366,17 @@ class KataGoRolloutBuffer:
                 self._storage["env_ids"] = torch.empty(self._alloc_samples, dtype=torch.long)
             self._storage["env_ids"][off:off + n] = env_ids.detach().cpu()
 
+        if self_play is not None:
+            if not self._has_self_play:
+                if "self_play" not in self._storage:
+                    self._storage["self_play"] = torch.empty(self._alloc_samples, dtype=torch.bool)
+                # The first direct game may start partway through a reused buffer.
+                self._storage["self_play"][:off] = False
+                self._has_self_play = True
+            self._storage["self_play"][off:off + n] = self_play.detach().cpu()
+        elif self._has_self_play:
+            self._storage["self_play"][off:off + n] = False
+
         if next_value_override is not None:
             if "next_value_override" not in self._storage:
                 # Late init — first add didn't supply override but this one does.
@@ -373,24 +398,25 @@ class KataGoRolloutBuffer:
         self._write_offset = off + n
         self._step_count += 1
 
-    def fill_alternating_perspective_overrides(self) -> None:
-        """No-league perspective fix: every Shogi ply alternates side, so
+    def fill_alternating_perspective_overrides(self, *, match_league_horizon: bool = False) -> None:
+        """Full-grid self-play: every Shogi ply alternates side, so
         ``values[t+1]`` (the default GAE bootstrap) is in the opponent's
         frame, not the mover-of-step-t frame. For each non-terminal continuing
         transition where the caller has not already supplied an override
         (e.g. a truncation override from the rollout), set
         ``next_value_override[t, n] = -values[t+1, n]``.
 
-        No-op for the split-merge / env_ids layout, where pending-transition
-        bookkeeping already keeps consecutive learner values in a consistent
-        perspective.
+        With match_league_horizon, two plies share one league turn's gamma
+        and lambda. Otherwise keep the original per-ply discounts. Split-merge
+        rollouts use their per-transition self_play mask instead.
 
         Must be called after the rollout loop completes and before
         ``KataGoPPOAlgorithm.update``.
         """
         if self._has_env_ids:
-            return  # split-merge layout — perspective handled by pending protocol
+            return
         self.alternating_perspective = True
+        self.match_league_horizon = match_league_horizon
         T = self._step_count
         if T <= 1:
             return  # no t+1 to read from
@@ -439,6 +465,8 @@ class KataGoRolloutBuffer:
         }
         if self._has_env_ids and "env_ids" in self._storage:
             result["env_ids"] = self._storage["env_ids"][:off].reshape(-1)
+        if self._has_self_play:
+            result["self_play"] = self._storage["self_play"][:off]
         if self._has_next_value_override and "next_value_override" in self._storage:
             result["next_value_override"] = (
                 self._storage["next_value_override"][:off].reshape(-1)
@@ -744,7 +772,6 @@ class KataGoPPOAlgorithm:
         total_samples = data["rewards"].numel()
 
         gae_dones_key = "terminated" if self.params.use_terminated_for_gae else "dones"
-        trace_sign = -1.0 if buffer.alternating_perspective else 1.0
 
         # GAE computation — runs on CPU (buffer stores data on CPU).
         # Force float32 for GAE inputs: under AMP, value estimates may be
@@ -754,6 +781,10 @@ class KataGoPPOAlgorithm:
 
         if "env_ids" not in data and total_samples == T * N:
             # Vectorized path: batched GAE over (T, N) grid
+            trace_sign = -1.0 if buffer.alternating_perspective else 1.0
+            gamma, lam = self.params.gamma, self.params.gae_lambda
+            if buffer.match_league_horizon:
+                gamma, lam = math.sqrt(gamma), math.sqrt(lam)
             rewards_2d = data["rewards"].reshape(T, N).float()
             values_2d = data["values"].reshape(T, N).float()
             terminated_2d = data[gae_dones_key].reshape(T, N)
@@ -778,7 +809,7 @@ class KataGoPPOAlgorithm:
                 advantages = compute_gae_gpu(
                     rewards_2d.to(device), values_2d.to(device),
                     terminated_2d.to(device), next_values.detach().float(),
-                    gamma=self.params.gamma, lam=self.params.gae_lambda,
+                    gamma=gamma, lam=lam,
                     trace_dones=data["dones"].reshape(T, N).to(device), trace_sign=trace_sign,
                     next_value_override=(
                         override_2d.to(device) if override_2d is not None else None
@@ -787,7 +818,7 @@ class KataGoPPOAlgorithm:
             else:
                 advantages = compute_gae(
                     rewards_2d, values_2d, terminated_2d,
-                    next_values_cpu, gamma=self.params.gamma, lam=self.params.gae_lambda,
+                    next_values_cpu, gamma=gamma, lam=lam,
                     trace_dones=data["dones"].reshape(T, N), trace_sign=trace_sign,
                     next_value_override=override_2d,
                 ).reshape(-1)
@@ -806,17 +837,17 @@ class KataGoPPOAlgorithm:
             sort_idx = torch.argsort(env_ids, stable=True)
             sorted_ids = env_ids[sort_idx]
             unique_envs, counts = sorted_ids.unique_consecutive(return_counts=True)
-            splits = torch.split(sort_idx, counts.tolist())
+            env_lengths = counts.tolist()
+            splits = torch.split(sort_idx, env_lengths)
 
             N_env = len(unique_envs)
-            env_lengths = counts.tolist()
             max_T = max(env_lengths)
 
             rewards_pad = torch.zeros(max_T, N_env)
             values_pad = torch.zeros(max_T, N_env)
-            trace_dones_pad = torch.ones(max_T, N_env)
+            trace_dones_pad = torch.ones(max_T, N_env, dtype=torch.bool)
             terminated_pad = torch.ones(max_T, N_env)  # padding = done to zero GAE
-            nv = torch.zeros(N_env)
+            self_play_pad = torch.zeros_like(trace_dones_pad) if "self_play" in data else None
 
             # Per-cell bootstrap override (e.g. V(terminal_observation) for
             # truncated finalized transitions). Padded layout — NaN sentinel
@@ -831,33 +862,35 @@ class KataGoPPOAlgorithm:
                     f"env_id {unique_envs.max().item()} >= next_values size "
                     f"{next_values_cpu.shape[0]}"
                 )
+            nv = next_values_cpu[unique_envs]
             for i, idx in enumerate(splits):
                 L = env_lengths[i]
                 rewards_pad[:L, i] = data["rewards"][idx]
                 values_pad[:L, i] = data["values"][idx]
                 terminated_pad[:L, i] = data[gae_dones_key][idx]
                 trace_dones_pad[:L, i] = data["dones"][idx]
-                nv[i] = next_values_cpu[unique_envs[i]]
+                if self_play_pad is not None:
+                    self_play_pad[:L, i] = data["self_play"][idx]
                 if override_pad is not None:
                     override_pad[:L, i] = data["next_value_override"][idx].float()
 
-            lengths_t = torch.tensor(env_lengths)
             if device.type == "cuda":
                 from keisei.training.gae import compute_gae_padded_gpu
                 padded_adv = compute_gae_padded_gpu(
                     rewards_pad.to(device), values_pad.to(device),
                     terminated_pad.to(device), nv.to(device),
-                    lengths_t, gamma=self.params.gamma, lam=self.params.gae_lambda,
-                    trace_dones=trace_dones_pad.to(device), trace_sign=trace_sign,
+                    counts, gamma=self.params.gamma, lam=self.params.gae_lambda,
+                    trace_dones=trace_dones_pad.to(device),
+                    self_play=self_play_pad.to(device) if self_play_pad is not None else None,
                     next_value_override=(
                         override_pad.to(device) if override_pad is not None else None
                     ),
                 ).cpu()
             else:
                 padded_adv = compute_gae_padded(
-                    rewards_pad, values_pad, terminated_pad, nv, lengths_t,
+                    rewards_pad, values_pad, terminated_pad, nv, counts,
                     gamma=self.params.gamma, lam=self.params.gae_lambda,
-                    trace_dones=trace_dones_pad, trace_sign=trace_sign,
+                    trace_dones=trace_dones_pad, self_play=self_play_pad,
                     next_value_override=override_pad,
                 )
 

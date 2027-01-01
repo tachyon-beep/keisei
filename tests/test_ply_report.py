@@ -12,6 +12,7 @@ import pytest
 from keisei.db import _DDL
 from keisei.training.paired_evaluation import _conversion, _counts, _estimate, _Game, _scores
 from scripts.ply_report import main
+from scripts.ply_trial import OPPONENT_POLICIES, _evaluation
 
 
 def _clone(path: Path, rows: list[tuple[int, int, float | None]]) -> Path:
@@ -150,3 +151,65 @@ def test_paired_report_compares_common_caps_and_counts_only_live_repetitions(tmp
         assert scaled["fixed"]["live_after_512"]["candidate_ahead"]["conversion_rate"] == pytest.approx(1 / 3)
     else:
         assert "768_scale_512" not in paired["by_cap"]
+
+
+def test_opponent_report_distinguishes_control_and_initial_with_shared_filenames(tmp_path, capsys):
+    plan = _evaluation(tmp_path, True)
+    plan["openings"] = 2
+    (tmp_path / "trial.json").write_text(json.dumps({"opponent_policies": OPPONENT_POLICIES, "evaluation": plan}))
+    paired = {
+        "short_ply": 512, "long_ply": None, "references": plan["reference_paths"], "seed": plan["seed"],
+        "opening_plies": plan["opening_plies"], "openings": 2, "statistics": "Opening-block intervals", "results": [],
+    }
+    outcomes = {
+        "initial": ("loss", "draw"), "control": ("draw", "draw"), "hybrid": ("win", "win"),
+        "self_play": ("loss", "loss"), "stable": ("win", "truncation"),
+    }
+    # Intentionally put stable last; positional mapping would swap it with hybrid.
+    for name, values in outcomes.items():
+        games = [_Game(i, ref, color, 512, outcome, None, 5 if outcome == "truncation" else 1)
+                 for i, outcome in enumerate(values) for ref in range(3) for color in ("black", "white")]
+        scores = _scores(games, 2)
+        batch = {**_counts(games), "records": [vars(g) for g in games], "score": _estimate(scores), "max_ply": 512, "move_count_scale": 512}
+        if name == "initial":
+            initial = scores
+            paired["initial"] = {"candidate": plan["initial"], "short": batch}
+            continue
+        if name == "control":
+            control = scores
+        else:
+            batch["score_minus_first"] = _estimate(scores - control, delta=True)
+        batch["score_minus_initial"] = _estimate(scores - initial, delta=True)
+        paired["results"].append({"candidate": plan["candidates"][name], "short": batch})
+        path = tmp_path / name
+        epochs = range(1000, 1099 if name == "self_play" else 1100)
+        _clone(path, [(e, 10, 0.4) for e in epochs])
+        (path / "train.log").write_text("".join(_log(e, 11, 9, 72) for e in epochs))
+
+    def report():
+        (tmp_path / "paired.json").write_text(json.dumps(paired))
+        main([str(tmp_path)])
+        return json.loads(capsys.readouterr().out)
+
+    data = report()
+    stable = data["arms"]["stable"]
+    assert stable["recorded_gpu_training_hours"] == 2 and stable["labels_per_second"] == pytest.approx(11 / 72)
+    assert stable["label_coverage"] == 0.55 and stable["truncation_rate"] == 0.4
+    scores = data["paired"]["by_cap"]["512"]
+    assert scores["initial"]["score"]["mean"] == 0.25
+    assert scores["control"]["score_minus_initial"]["mean"] == 0.25
+    assert scores["stable"]["score_minus_initial"]["mean"] == 0.5
+    assert scores["stable"]["score_minus_control"]["ci95"] == pytest.approx([-0.24, 0.74])
+    assert scores["stable"]["truncation_rate"] == 0.5
+    rate = scores["stable"]["score_minus_initial_per_gpu_hour"]
+    assert rate["mean"] == rate["se"] == 0.25 and rate["ci95"] == pytest.approx([-0.24, 0.5])
+    assert scores["self_play"]["score_minus_initial_per_gpu_hour"] is None  # Incomplete resource history.
+    assert scores["hybrid"]["score_minus_control"]["mean"] == 0.5
+
+    # Keeping the game count but losing a colour must not pass completeness checks.
+    records = paired["results"][1]["short"]["records"]
+    records[0]["candidate_color"] = "white"
+    assert report()["paired"]["status"] == "partial"
+    records[0]["candidate_color"] = "black"
+    paired["results"][1]["candidate"] = paired["results"][2]["candidate"]
+    assert report()["paired"]["status"] == "partial"

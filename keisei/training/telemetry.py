@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def _write_snapshots(
-    db_path: str, games: list[dict[str, Any]], values: tuple[float, ...], opponent_id: int | None,
+    db_path: str, games: list[dict[str, Any]], values: tuple[float, ...], opponent_ids: tuple[int | None, ...] | None,
 ) -> None:
     snapshots = [
         {
@@ -35,7 +35,7 @@ def _write_snapshots(
             "in_check": int(game.get("in_check", False)),
             "move_history_json": json.dumps(game.get("move_history", [])),
             "value_estimate": values[i] if i < len(values) else 0.0,
-            "opponent_id": opponent_id,
+            "opponent_id": opponent_ids[i] if opponent_ids is not None else None,
         }
         for i, game in enumerate(games)
     ]
@@ -61,9 +61,9 @@ class TelemetryWriter:
             )
             self._ready.notify()
 
-    def snapshots(self, games: list[dict[str, Any]], values: list[float], opponent_id: int | None) -> None:
+    def snapshots(self, games: list[dict[str, Any]], values: list[float], opponent_ids: tuple[int | None, ...] | None) -> None:
         """Take ownership of VecEnv's fresh spectator dictionaries, not the environment."""
-        batch = partial(_write_snapshots, self._db_path, games, tuple(values), opponent_id)
+        batch = partial(_write_snapshots, self._db_path, games, tuple(values), opponent_ids)
         with self._ready:
             self._snapshots = batch
             self._ready.notify()

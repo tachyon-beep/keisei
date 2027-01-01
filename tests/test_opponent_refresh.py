@@ -25,6 +25,15 @@ def test_retained_cohort_refreshes_weights_between_epochs(tmp_path, monkeypatch)
     )
     original = loop.ppo.update
     calls = 0
+    used_biases = []
+    load = loop.store.load_opponent
+
+    def observe(*args, **kwargs):
+        model = load(*args, **kwargs)
+        model.register_forward_pre_hook(lambda m, _: used_biases.append(m.score_fc2.bias.item()))
+        return model
+
+    monkeypatch.setattr(loop.store, "load_opponent", observe)
 
     def update(*args, **kwargs):
         nonlocal calls
@@ -40,4 +49,4 @@ def test_retained_cohort_refreshes_weights_between_epochs(tmp_path, monkeypatch)
     monkeypatch.setattr(loop.ppo, 'update', update)
     loop.run(num_epochs=2, steps_per_epoch=2)
     assert calls == 2
-    assert loop._opponent_models[opponent.id].score_fc2.bias.item() == pytest.approx(0.42)
+    assert used_biases[-1] == pytest.approx(0.42)

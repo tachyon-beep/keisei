@@ -63,8 +63,7 @@ def run_one_epoch_rollout(
     for step_i in range(steps):
         loop.global_step += 1
 
-        # Simple self-play path (no league/opponent) — mirrors the
-        # else branch in _run_training_body when _current_opponent is None.
+        # Mirror the full-batch self-play branch in _run_training_body.
         actions, log_probs, values = loop.ppo.select_actions(
             obs, legal_masks, value_adapter=loop.value_adapter,
         )

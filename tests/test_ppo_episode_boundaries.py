@@ -26,8 +26,11 @@ def _capture_updates(loop):
     return batches, patch.object(loop.ppo, "update", side_effect=capture)
 
 
-def test_completed_selfplay_game_supervises_both_players_earlier_positions(tmp_path):
-    config = dataclasses.replace(_config(tmp_path, 50), league=None)
+@pytest.mark.parametrize("rated_league", [False, True])
+def test_completed_selfplay_game_supervises_both_players_earlier_positions(tmp_path, rated_league):
+    base = _config(tmp_path, 50)
+    league = dataclasses.replace(base.league, opponent_policy="self_play") if rated_league else None
+    config = dataclasses.replace(base, league=league)
     env = _make_mock_katago_vecenv(alternate_players=True, terminate_at_step=3)
     loop = KataGoTrainingLoop(config, vecenv=env)
     batches, capture = _capture_updates(loop)

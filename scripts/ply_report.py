@@ -1,4 +1,4 @@
-"""Report the three ply-limit trials without updating their leagues or selecting a winner."""
+"""Report the Musashi ply-limit or opponent-policy pilot without updating leagues or selecting a winner."""
 
 from __future__ import annotations
 
@@ -130,7 +130,60 @@ def _late(long: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _paired(path: Path) -> dict[str, Any]:
+def _per_hour(delta: dict[str, Any], hours: float | None) -> dict[str, Any] | None:
+    if not hours:
+        return None
+    return {
+        "openings": delta["openings"], "mean": delta["mean"] / hours,
+        "se": delta["se"] / hours if delta["se"] is not None else None,
+        "ci95": [bound / hours for bound in delta["ci95"]] if delta["ci95"] is not None else None,
+    }
+
+
+def _opponent_paired(data: dict[str, Any], plan: dict[str, Any], arms: dict[str, Any]) -> dict[str, Any]:
+    # All four end checkpoints have the same filename. Match their full
+    # prepared paths, and require the first contrast to use the league control.
+    candidates = plan["candidates"]
+    results = data.get("results", [])
+    initial = data.get("initial", {})
+    names = {path: name for name, path in candidates.items()}
+    if (set(candidates) != set(arms) or len(results) != len(arms) or not results
+            or results[0].get("candidate") != candidates["control"]
+            or {result.get("candidate") for result in results} != set(names)
+            or initial.get("candidate") != plan["initial"]
+            or data.get("references") != plan["reference_paths"] or data.get("long_ply") is not None
+            or data.get("short_ply") != 512 or any(data.get(k) != plan[k] for k in ("openings", "opening_plies", "seed"))):
+        return {"status": "partial", "reason": "Mismatched opponent-policy checkpoints or evaluation design"}
+    expected = {(i, j, color) for i in range(data["openings"]) for j in range(len(data["references"])) for color in ("black", "white")}
+    names[plan["initial"]] = "initial"
+    scores = {}
+    for result in [initial, *results]:
+        name = names[result["candidate"]]
+        batch = result.get("short", {})
+        games = batch.get("records", ())
+        if ((batch.get("max_ply"), batch.get("move_count_scale")) != (512, 512)
+                or len(games) != len(expected) or any(g.get("termination_reason") is None for g in games)
+                or {(g.get("opening"), g.get("reference"), g.get("candidate_color")) for g in games} != expected):
+            return {"status": "partial", "reason": f"Incomplete 512/512 game records for {name}"}
+        scores[name] = {
+            "score": batch["score"], "games": batch["games"], "truncations": batch["truncations"],
+            "truncation_rate": _ratio(batch["truncations"], batch["games"]),
+            "repetitions": sum(g["termination_reason"] == 2 for g in games),
+        }
+        if name != "initial":
+            delta = batch["score_minus_initial"]
+            scores[name].update(
+                score_minus_control=batch["score_minus_first"] if name != "control" else None,
+                score_minus_initial=delta,
+                score_minus_initial_per_gpu_hour=_per_hour(delta, arms[name]["recorded_gpu_training_hours"]),
+            )
+    return {
+        "status": "complete", "seed": data["seed"], "openings": data["openings"], "references": data["references"],
+        "statistics": data["statistics"], "by_cap": {"512": scores},
+    }
+
+
+def _paired(path: Path, arms: dict[str, Any], plan: dict[str, Any] | None) -> dict[str, Any]:
     if not path.is_file():
         return {"status": "pending"}
     try:
@@ -138,6 +191,8 @@ def _paired(path: Path) -> dict[str, Any]:
             data = json.load(stream)
     except json.JSONDecodeError:
         return {"status": "partial", "reason": "Incomplete or invalid paired.json"}
+    if plan is not None:
+        return _opponent_paired(data, plan, arms)
     if len(data.get("results", ())) != len(_ARMS) or (data.get("short_ply"), data.get("long_ply")) != (512, 768):
         return {"status": "partial", "reason": "Expected three candidates at 512 and 768 plies"}
     expected = 2 * data["openings"] * len(data["references"])
@@ -169,9 +224,22 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, metavar="ROOT")
     root = parser.parse_args(argv).root
-    arms = {name: _arm(root / name) for name in _ARMS}
+    manifest = root / "trial.json"
+    trial = json.loads(manifest.read_text()) if manifest.is_file() else {}
+    policies = trial.get("opponent_policies")
+    arms = {name: _arm(root / name) for name in (policies or _ARMS)}
+    report: dict[str, Any] = {"epochs_inclusive": _BOUNDS, "arms": arms}
+    if policies:
+        report["gpu_hour_definition"] = (
+            "One GPU times the sum of the 100 logged trainer epoch wall times, including in-epoch dispatch and checkpoints, "
+            "divided by 3600. Excludes startup, post-training tournament drain and evaluation. Rate intervals condition on "
+            "recorded time; exploratory across openings, not independent training runs."
+        )
     baseline = arms["control"]
     for name, arm in arms.items():
+        if policies:
+            arm["opponent_policy"] = policies[name]
+            arm["recorded_gpu_training_hours"] = arm["elapsed_s"] / 3600 if arm["status"] == "complete" else None
         if arm["status"] != "complete":
             continue  # Rates are provisional until the full training budget has been measured.
         truncation, coverage = arm["truncation_rate"], arm["label_coverage"]
@@ -182,7 +250,8 @@ def main(argv: list[str] | None = None) -> None:
             comparable = baseline["status"] == "complete" and speed is not None and control is not None
             arm["labels_per_second_minus_control"] = speed - control if comparable else None
             arm["faster_than_control"] = speed > control if comparable else None
-    print(json.dumps({"epochs_inclusive": _BOUNDS, "arms": arms, "paired": _paired(root / "paired.json")}, allow_nan=False))
+    report["paired"] = _paired(root / "paired.json", arms, trial["evaluation"] if policies else None)
+    print(json.dumps(report, allow_nan=False))
 
 
 if __name__ == "__main__":

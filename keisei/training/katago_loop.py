@@ -55,10 +55,11 @@ from keisei.training.katago_ppo import (
 )
 from keisei.training.match_scheduler import MatchScheduler, build_match_class_weights
 from keisei.training.model_registry import build_model
-from keisei.training.opponent_store import OpponentEntry, OpponentStore, Role
+from keisei.training.opponent_store import OpponentEntry, OpponentStore
 from keisei.training.outcomes import GameOutcomeTracker
 from keisei.training.policy import masked_categorical
 from keisei.training.priority_scorer import PriorityScorer
+from keisei.training.rollout_opponents import RolloutOpponents
 from keisei.training.telemetry import TelemetryWriter
 from keisei.training.tiered_pool import TieredPool
 from keisei.training.tournament import LeagueTournament
@@ -461,46 +462,6 @@ def create_lr_scheduler(
         raise ValueError(f"Unknown schedule type '{schedule_type}'")
 
 
-class _LearnerMatchups:
-    """Attribute completed games to tiers, not to the last model in a rollout."""
-
-    def __init__(self, num_envs: int, scheduler: MatchScheduler) -> None:
-        self.scheduler = scheduler
-        self.roles: list[Role | None] = [None] * num_envs
-        self.counts: dict[Role, list[int]] = {}
-
-    def assign(self, lane: int, entry: OpponentEntry, learner_id: int | None) -> None:
-        # A bounded resident cohort can change while a game is in progress.
-        # Never credit a mixed-tier game or bootstrap self-play to a single tier.
-        previous = self.roles[lane]
-        if entry.id == learner_id or (previous is not None and previous != entry.role):
-            self.roles[lane] = Role.UNASSIGNED
-        else:
-            self.roles[lane] = entry.role
-
-    def finish(self, lane: int, terminal: bool, reward: float) -> None:
-        role = self.roles[lane]
-        assert role is not None
-        self.roles[lane] = None
-        if role not in self.counts:
-            self.counts[role] = [0, 0, 0, 0]
-        if not terminal:
-            self.counts[role][3] += 1
-            return
-        self.counts[role][0 if reward > 0 else 1 if reward < 0 else 2] += 1
-        if role != Role.UNASSIGNED:
-            self.scheduler.record_learner_result(role, won=reward > 0)
-
-    def log_epoch(self, epoch: int) -> None:
-        for role, counts in self.counts.items():
-            logger.info(
-                "Epoch %d learner vs %s: W/L/D/cap=%d/%d/%d/%d rolling_win_rate=%s",
-                epoch, role.value if role != Role.UNASSIGNED else "mixed/self", *counts,
-                self.scheduler.tier_win_rate(role),
-            )
-        self.counts.clear()
-
-
 class KataGoTrainingLoop:
     def __init__(
         self, config: AppConfig, vecenv: Any = None,
@@ -687,18 +648,10 @@ class KataGoTrainingLoop:
         self.store: OpponentStore | None = None
         self.tiered_pool: TieredPool | None = None
         self.scheduler: MatchScheduler | None = None
-        self._current_opponent: torch.nn.Module | None = None
-        self._current_opponent_entry: OpponentEntry | None = None
         self._learner_entry_id: int | None = None
         self._tournament: LeagueTournament | None = None
         self._dispatcher: TournamentDispatcher | None = None
 
-        # Keep model residency bounded even for games spanning multiple rollouts.
-        self._opponent_models: dict[int, torch.nn.Module] | None = None
-        self._opponent_pool_fingerprint: frozenset[tuple[int, str, str | None]] = frozenset()
-        self._opponent_device_map: dict[int, torch.device | None] = {}
-        self._env_opponent_ids: np.ndarray | None = None
-        self._loaded_by_role: dict[Role, list[OpponentEntry]] = {}
         if config.league is not None:
             weights = build_match_class_weights(config.league.scheduler)
             self.scheduler = MatchScheduler(
@@ -907,25 +860,6 @@ class KataGoTrainingLoop:
                 self.dist_ctx.rank,
             )
 
-    def _entries_excluding_learner(
-        self, entries_by_role: dict[Role, list[OpponentEntry]],
-    ) -> dict[Role, list[OpponentEntry]]:
-        """Filter out the learner's own entry to prevent self-play.
-
-        Falls back to the unfiltered pool when filtering would leave every
-        bucket empty (e.g. fresh bootstrap where the learner snapshot is the
-        only active entry).  Self-play is preferable to crashing.
-        """
-        if self._learner_entry_id is None:
-            return entries_by_role
-        filtered = {
-            role: [e for e in entries if e.id != self._learner_entry_id]
-            for role, entries in entries_by_role.items()
-        }
-        if any(filtered.values()):
-            return filtered
-        return entries_by_role
-
     def _publish_total_epochs(self, num_epochs: int) -> None:
         # Store total planned epochs in DB so the dashboard can show progress.
         # Failure here is non-fatal (the dashboard simply won't show a
@@ -976,7 +910,13 @@ class KataGoTrainingLoop:
         # assigns a color for the next game.
         game_learner_sides: np.ndarray | None = None
         game_learner_sides_t: torch.Tensor | None = None
-        matchups = _LearnerMatchups(self.num_envs, self.scheduler) if self.scheduler is not None else None
+        league = self.config.league
+        opponents = None
+        if league is not None:
+            logger.info("Training opponent policy: %s", league.opponent_policy)
+            if league.opponent_policy != "self_play":
+                assert self.scheduler is not None and self.store is not None
+                opponents = RolloutOpponents(league, self.scheduler, self.store, self.num_envs, self.device)
 
         start_epoch = self.epoch
         for epoch_i in range(start_epoch, start_epoch + num_epochs):
@@ -985,191 +925,17 @@ class KataGoTrainingLoop:
             if self.device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(self.device)
 
-            # Sample opponent for this epoch (if league enabled)
-            if self.scheduler is not None:
-                # tiered_pool is co-initialized with scheduler in __init__
+            direct = None
+            direct_t = None
+            if opponents is not None:
                 assert self.tiered_pool is not None
-                full_by_role = self._entries_excluding_learner(self.tiered_pool.entries_by_role())
-                opp_device_cfg = (
-                    self.config.league.opponent_device
-                    if self.config.league and self.config.league.opponent_device
-                    else None
-                )
-                # Validate the configured opponent device exists; fall back to
-                # learner device if it doesn't (e.g. single-GPU machine).
-                if opp_device_cfg and opp_device_cfg.startswith("cuda"):
-                    try:
-                        idx = int(opp_device_cfg.split(":")[-1]) if ":" in opp_device_cfg else 0
-                        if idx >= torch.cuda.device_count():
-                            if not getattr(self, "_opp_device_warned", False):
-                                logger.warning(
-                                    "opponent_device=%s not available (%d GPUs), "
-                                    "falling back to %s",
-                                    opp_device_cfg, torch.cuda.device_count(), self.device,
-                                )
-                                self._opp_device_warned = True
-                            opp_device_cfg = None
-                    except ValueError:
-                        opp_device_cfg = None
-                opp_device = opp_device_cfg or str(self.device)
+                opponents.start_epoch(self.tiered_pool.entries_by_role(), self._learner_entry_id)
+                opponent_devices = _resolve_opponent_devices(opponents.models, self.device)
+                if opponents.hybrid:
+                    direct = opponents.direct
+                    direct_t = torch.from_numpy(direct).to(self.device)
 
-                assert self.store is not None and self.config.league is not None
-                use_per_env_opps = self.config.league.per_env_opponents
-                sampled_entries: list[OpponentEntry] = []
-
-                if use_per_env_opps:
-                    # Sample K distinct opponents via role-weighted sampling
-                    # without replacement. Decouples training's per-step rollout
-                    # cost from pool size: regardless of how many entries the
-                    # tournament pushes into the pool, training fans out over
-                    # only K models per step. Diversity comes from resampling K
-                    # across epochs, not from fanning out within a single epoch.
-                    k = self.config.league.opponents_per_epoch
-                    try:
-                        sampled_entries = self.scheduler.sample_k_for_learner(
-                            full_by_role, k,
-                        )
-                    except ValueError:
-                        sampled_entries = []
-
-                    if not sampled_entries:
-                        logger.warning(
-                            "sample_k_for_learner returned empty at epoch %d — "
-                            "falling back to single-opponent mode", epoch_i,
-                        )
-                        use_per_env_opps = False
-
-                if use_per_env_opps:
-                    # Delta-load: reuse already-resident models across epochs
-                    # when the sampled cohort overlaps with the previous one.
-                    # Only the new entries incur disk I/O + GPU transfer.
-                    revisions: dict[int, str | None] = {}
-                    for entry in sampled_entries:
-                        try:
-                            revisions[entry.id] = self.store.checkpoint_version(entry)
-                        except FileNotFoundError:
-                            revisions[entry.id] = None
-                    new_fingerprint = frozenset(
-                        (e.id, e.checkpoint_path, revisions[e.id]) for e in sampled_entries
-                    )
-                    pool_changed = new_fingerprint != self._opponent_pool_fingerprint
-
-                    if pool_changed:
-                        sampled_ids = {e.id for e in sampled_entries}
-                        current: dict[int, torch.nn.Module] = self._opponent_models or {}
-
-                        # Release models no longer in the sampled cohort
-                        # (frees VRAM). Safe at epoch start: ppo.update()
-                        # backward pass is a CUDA sync point, so all prior
-                        # rollout kernels have completed.
-                        stale_ids = [eid for eid in current if eid not in sampled_ids]
-                        for eid in stale_ids:
-                            del current[eid]
-                        if stale_ids and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-
-                        # NOTE: Models are loaded at epoch start and NOT
-                        # refreshed mid-epoch. Dynamic entries may be trained
-                        # on the tournament thread between loads, making these
-                        # snapshots up to ~1 epoch stale. The lag is intentional:
-                        # mid-epoch reloads would risk inference inconsistency
-                        # within a rollout and add CUDA sync overhead. Dynamic
-                        # updates are small (§10.2: lr_scale=0.25, 2 epochs).
-                        loaded_entries: list[OpponentEntry] = []
-                        for e in sampled_entries:
-                            if e.id in current and getattr(
-                                current[e.id], "_keisei_checkpoint_version", None,
-                            ) == revisions[e.id] and revisions[e.id] is not None:
-                                loaded_entries.append(e)
-                                continue
-                            current.pop(e.id, None)
-                            try:
-                                current[e.id] = self.store.load_opponent(
-                                    e, device=opp_device,
-                                )
-                            except (FileNotFoundError, RuntimeError) as err:
-                                logger.warning(
-                                    "Skipping opponent id=%d (epoch %d): %s",
-                                    e.id, epoch_i, err,
-                                )
-                                continue
-                            loaded_entries.append(e)
-
-                        self._opponent_models = current
-                        # Record loaded revisions so a failed load or a save
-                        # racing this refresh is retried at the next epoch.
-                        self._opponent_pool_fingerprint = frozenset(
-                            (e.id, e.checkpoint_path, getattr(
-                                current[e.id], "_keisei_checkpoint_version", None,
-                            )) for e in loaded_entries
-                        )
-                        # Set eval mode + pre-compute device map. Hoisted out
-                        # of the rollout hot loop (199dc54): eval/device probe
-                        # per step × K models × 512 steps adds up fast.
-                        for m in self._opponent_models.values():
-                            m.eval()
-                        self._opponent_device_map = _resolve_opponent_devices(
-                            self._opponent_models, self.device,
-                        )
-                        logger.info(
-                            "Opponent cohort changed: %d resident models "
-                            "(K=%d sampled from pool=%d)",
-                            len(self._opponent_models), k, sum(map(len, full_by_role.values())),
-                        )
-                        sampled_entries = loaded_entries
-                    else:
-                        assert self._opponent_models is not None
-                        # Same cohort as last epoch — still re-validate against
-                        # currently-resident models in case a prior load
-                        # dropped any for corruption.
-                        sampled_entries = [
-                            e for e in sampled_entries if e.id in self._opponent_models
-                        ]
-
-                    # C3 guard: if every sampled entry's checkpoint was
-                    # corrupt/missing, fall back to single-opponent mode
-                    # rather than crash downstream.
-                    if not sampled_entries:
-                        logger.warning(
-                            "All sampled opponent checkpoints failed to load — "
-                            "falling back to single-opponent mode for epoch %d",
-                            epoch_i,
-                        )
-                        use_per_env_opps = False
-
-                if use_per_env_opps:
-                    assert self._opponent_models is not None
-                    # Build the role view over the sampled cohort — this is
-                    # what drives per-env assignment and mid-epoch re-sampling
-                    # on game done. Training only ever sees these K models.
-                    self._loaded_by_role = {
-                        role: [] for role in (Role.FRONTIER_STATIC, Role.RECENT_FIXED, Role.DYNAMIC)
-                    }
-                    for e in sampled_entries:
-                        self._loaded_by_role[e.role].append(e)
-
-                    self._env_opponent_ids = np.empty(self.num_envs, dtype=np.int64)
-                    self._current_opponent_entry = sampled_entries[0]
-                    self._current_opponent = self._opponent_models[sampled_entries[0].id]
-                else:
-                    self._opponent_models = None
-                    self._opponent_pool_fingerprint = frozenset()
-                    self._env_opponent_ids = None
-                    self._loaded_by_role = {}
-                    self._current_opponent_entry = self.scheduler.sample_for_learner(full_by_role)
-                    self._current_opponent = self.store.load_opponent(
-                        self._current_opponent_entry, device=opp_device,
-                    )
-
-                assert matchups is not None
-                for env_i in range(self.num_envs):
-                    entry = self._current_opponent_entry
-                    if self._env_opponent_ids is not None:
-                        entry = self.scheduler.sample_for_learner(self._loaded_by_role)
-                        self._env_opponent_ids[env_i] = entry.id
-                    matchups.assign(env_i, entry, self._learner_entry_id)
-
-            if (self._current_opponent is not None
+            if (opponents is not None
                     and epoch_i == start_epoch
                     and start_epoch > 0
                     and self.dist_ctx.is_main):
@@ -1194,11 +960,7 @@ class KataGoTrainingLoop:
             # Invariant: learner_side[env] always reflects the color for
             # the game CURRENTLY RUNNING in that env. Re-randomization
             # happens exclusively on dones, never mid-game.
-            use_color_rand = (
-                self.config.league is not None
-                and self.config.league.color_randomization
-                and self._current_opponent is not None
-            )
+            use_color_rand = league is not None and league.color_randomization and opponents is not None
             learner_side: int | np.ndarray
             if use_color_rand:
                 if game_learner_sides is None:
@@ -1219,9 +981,9 @@ class KataGoTrainingLoop:
                 learner_side = 0
                 learner_side_t = None  # only used when use_color_rand is True
             pending: PendingTransitions | None = None
-            _scratch_log_probs = torch.zeros(self.num_envs, device=self.device)
-            _scratch_values = torch.zeros(self.num_envs, device=self.device)
-            if self._current_opponent is not None:
+            if opponents is not None:
+                _scratch_log_probs = torch.empty(self.num_envs, device=self.device)
+                _scratch_values = torch.empty(self.num_envs, device=self.device)
                 obs_channels = obs.shape[1]
                 action_space = self.buffer.action_space
                 pending = PendingTransitions(
@@ -1249,46 +1011,24 @@ class KataGoTrainingLoop:
                     if bool((step_active_mask & learner_to_move).any()):
                         raise RuntimeError("Unresolved learner decisions must be awaiting an opponent response")
 
-                if self._current_opponent is not None:
+                if opponents is not None:
                     assert pending is not None
                     pre_players = current_players.copy()
-                    # GPU copy of pre_players avoids .cpu().numpy() sync for indexing
                     pre_players_t = torch.from_numpy(pre_players).to(self.device)
-                    if use_color_rand:
-                        assert learner_side_t is not None
-                        learner_moved = pre_players_t.eq(learner_side_t)
-                    else:
-                        learner_moved = pre_players_t == learner_side  # type: ignore[assignment]  # Tensor.__eq__ returns Tensor at runtime
-                    if step_active_mask is not None:
-                        learner_moved &= step_active_mask
-                    step_learner_mask = learner_moved
-
-                    # Split-merge: learner vs opponent
+                    # Direct lanes use the mover's frame on every ply. Frozen
+                    # lanes keep the same learner color for the whole game.
+                    acting_side = np.where(direct, pre_players, learner_side) if direct is not None else learner_side
                     _t0 = time.monotonic()
-                    if self._opponent_models and self._env_opponent_ids is not None:
-                        sm_result = split_merge_step(
-                            obs=obs, legal_masks=legal_masks,
-                            current_players=current_players,
-                            learner_model=self.model,
-                            opponent_models=self._opponent_models,
-                            env_opponent_ids=self._env_opponent_ids,
-                            learner_side=learner_side,
-                            value_adapter=self.value_adapter,
-                            opponent_devices=self._opponent_device_map,
-                            active_mask=step_active_mask,
-                        )
-                    else:
-                        sm_result = split_merge_step(
-                            obs=obs, legal_masks=legal_masks,
-                            current_players=current_players,
-                            learner_model=self.model,
-                            opponent_model=self._current_opponent,
-                            learner_side=learner_side,
-                            value_adapter=self.value_adapter,
-                            active_mask=step_active_mask,
-                        )
+                    sm_result = split_merge_step(
+                        obs=obs, legal_masks=legal_masks, current_players=current_players,
+                        learner_model=self.model, opponent_models=opponents.models,
+                        env_opponent_ids=opponents.slots, learner_side=acting_side,
+                        value_adapter=self.value_adapter, opponent_devices=opponent_devices,
+                        active_mask=step_active_mask,
+                    )
                     _t1 = time.monotonic()
                     _acc_inference += _t1 - _t0
+                    learner_moved = step_learner_mask = sm_result.learner_mask
                     actions = sm_result.actions
                     action_list = actions.tolist()
                     if step_active_mask is None:
@@ -1316,18 +1056,17 @@ class KataGoTrainingLoop:
                     terminated_count_t += terminated.bool().sum()
                     truncated_count_t += (truncated.bool() & ~terminated.bool()).sum()
 
-                    # Convert rewards to learner perspective
-                    learner_rewards = to_learner_perspective(rewards, pre_players, learner_side)
+                    learner_rewards = to_learner_perspective(rewards, pre_players, acting_side)
 
-                    # Track wins/losses/draws from learner perspective
+                    # Only historical games have a distinct learner. Draw and
+                    # color rates still cover all games, including direct play.
                     terminal_mask = terminated.bool()
                     if terminal_mask.any():
-                        t_rewards = learner_rewards[terminal_mask]
-                        # Engine produces exact integer-valued rewards (±1.0 or 0.0),
-                        # so float equality with == 0 is safe for draw detection.
+                        historical = terminal_mask if direct_t is None else terminal_mask & ~direct_t
+                        t_rewards = learner_rewards[historical]
                         win_acc += (t_rewards > 0).sum()
                         loss_acc += (t_rewards < 0).sum()
-                        draw_acc += (t_rewards == 0).sum()
+                        draw_acc += ((rewards == 0) & terminal_mask).sum()
 
                         # Per-color wins: use pre_players_t (last_mover) + raw rewards
                         # (from last_mover POV) to determine winner's color.
@@ -1374,14 +1113,14 @@ class KataGoTrainingLoop:
                         # that perspective to learner perspective.
                         term_current_players = 1 - pre_players
                         term_v_learner = sign_correct_bootstrap(
-                            term_v, term_current_players, learner_side,
+                            term_v, term_current_players, acting_side,
                         )
                         override_full = torch.full_like(term_v_learner, float("nan"))
                         override_full[truncated_only] = term_v_learner[truncated_only]
 
                     # --- Pending transition protocol ---
                     # Steps 1-2 finalize transitions from PRIOR steps.
-                    # Steps 3-4 create and possibly finalize transitions from THIS step.
+                    # Step 3 stores new decisions from THIS step.
                     # These populations are disjoint. Do not reorder.
 
                     # 1. Accumulate rewards into existing pending transitions
@@ -1412,79 +1151,53 @@ class KataGoTrainingLoop:
                             next_value_override=f_override,
                         )
 
-                    # 3. Create new pending for envs where learner just moved
-                    if learner_moved.any():
-                        li = sm_result.learner_indices
-                        # Scatter compact learner data to pre-allocated scratch tensors
-                        _scratch_log_probs.zero_()
+                    # 3. Only a live historical decision must await a reply.
+                    # Both colors of direct play are on-policy. Store each ply
+                    # immediately, including the last one before a PPO update.
+                    li = sm_result.learner_indices
+                    if li.numel():
+                        _scratch_log_probs[li] = sm_result.learner_log_probs.float()
                         _scratch_values.zero_()
-                        if li.numel() > 0:
-                            _scratch_log_probs[li] = sm_result.learner_log_probs.float()
-                            _scratch_values[li] = sm_result.learner_values.float()
-
-                        # Update spectator-facing value estimates so snapshots
-                        # reflect current policy predictions (not stale zeros).
+                        _scratch_values[li] = sm_result.learner_values.float()
                         self.latest_values = _scratch_values.tolist()
-
                         material = torch.from_numpy(
                             np.asarray(step_result.step_metadata.material_balance, dtype=np.float32),
                         ).to(self.device)
                         full_score_targets = material / self.score_norm
+                        resolved = dones.bool() if direct_t is None else dones.bool() | direct_t
+                        waiting = learner_moved & ~resolved
+                        if waiting.any():
+                            pending.create(
+                                waiting, obs, actions, _scratch_log_probs, _scratch_values,
+                                legal_masks, learner_rewards, full_score_targets,
+                            )
+                        immediate = (learner_moved & resolved).nonzero(as_tuple=True)[0]
+                        if immediate.numel():
+                            own_rewards = learner_rewards[immediate]
+                            own_terminal = terminated[immediate]
+                            self.buffer.add(
+                                obs[immediate], actions[immediate], _scratch_log_probs[immediate],
+                                _scratch_values[immediate], own_rewards, dones[immediate],
+                                own_terminal, legal_masks[immediate],
+                                _compute_value_cats(own_rewards, own_terminal.bool(), self.device),
+                                full_score_targets[immediate], env_ids=immediate,
+                                next_value_override=override_full[immediate] if override_full is not None else None,
+                                self_play=direct_t[immediate] if direct_t is not None else None,
+                            )
 
-                        pending.create(
-                            learner_moved, obs, actions, _scratch_log_probs,
-                            _scratch_values, legal_masks, learner_rewards,
-                            full_score_targets,
-                        )
-
-                        # 4. Immediately finalize if learner's own move was terminal
-                        imm_terminal = learner_moved & dones.bool()
-                        if imm_terminal.any():
-                            imm_finalized = pending.finalize(imm_terminal, dones, terminated)
-                            if imm_finalized is not None:
-                                imm_value_cats = _compute_value_cats(
-                                    imm_finalized["rewards"], imm_finalized["terminated"].bool(),
-                                    self.device,
-                                )
-                                imm_override = (
-                                    override_full[imm_finalized["env_ids"]]
-                                    if override_full is not None else None
-                                )
-                                self.buffer.add(
-                                    imm_finalized["obs"], imm_finalized["actions"],
-                                    imm_finalized["log_probs"], imm_finalized["values"],
-                                    imm_finalized["rewards"], imm_finalized["dones"],
-                                    imm_finalized["terminated"],
-                                    imm_finalized["legal_masks"], imm_value_cats,
-                                    imm_finalized["score_targets"],
-                                    env_ids=imm_finalized["env_ids"],
-                                    next_value_override=imm_override,
-                                )
-
-                    # --- Dones processing order (Changes 2+3) ---
-                    # 1. Finalize pending transitions (above — existing protocol)
-                    # 2. Report learner outcomes to the curriculum, then re-sample
-                    # 3. Re-randomize learner color
-                    # Steps 2-3 set up state for the NEXT game. Step 1 consumes
-                    # state from the COMPLETED game. Do not reorder.
-
+                    # Assign the next game only after crediting the old game.
                     terminal_np = np.asarray(step_result.terminated, dtype=bool)
                     done_idx_np = np.flatnonzero(terminal_np | np.asarray(step_result.truncated, dtype=bool))
                     if done_idx_np.size:
-                        assert matchups is not None and self.scheduler is not None
-                        assert self._current_opponent_entry is not None
                         done_rewards = learner_rewards[dones.bool()].cpu().tolist()
                         for lane, reward in zip(done_idx_np.tolist(), done_rewards, strict=True):
-                            matchups.finish(lane, bool(terminal_np[lane]), reward)
-                            # The extra masked step only closes pending responses.
-                            # A reset on the last regular step cannot play again
-                            # until the next cohort has been sampled.
-                            if step_i + 1 < steps_per_epoch:
-                                entry = self._current_opponent_entry
-                                if self._env_opponent_ids is not None:
-                                    entry = self.scheduler.sample_for_learner(self._loaded_by_role)
-                                    self._env_opponent_ids[lane] = entry.id
-                                matchups.assign(lane, entry, self._learner_entry_id)
+                            # The masked extra step never opens a new game.
+                            opponents.finish(
+                                lane, bool(terminal_np[lane]), reward, play_again=step_i + 1 < steps_per_epoch,
+                            )
+                        if opponents.hybrid:
+                            direct = opponents.direct
+                            direct_t = torch.from_numpy(direct).to(self.device)
 
                     if use_color_rand and done_idx_np.size:
                         assert learner_side_t is not None  # set when use_color_rand
@@ -1602,7 +1315,7 @@ class KataGoTrainingLoop:
                 legal_masks = torch.from_numpy(np.asarray(step_result.legal_masks)).to(self.device)
                 # An interruption heartbeat must not count a failed rollout step.
                 self.global_step += 1
-                self._maybe_write_snapshots()
+                self._maybe_write_snapshots(opponents)
                 self._maybe_update_heartbeat()
                 _acc_bookkeeping += time.monotonic() - _t2
 
@@ -1623,20 +1336,16 @@ class KataGoTrainingLoop:
             # Sign-correct bootstrap for split-merge mode: the value network
             # outputs from current-player perspective. When the opponent is to-move
             # at epoch end, the bootstrap value must be negated for learner-centric GAE.
-            if self._current_opponent is not None:
-                next_values = sign_correct_bootstrap(
-                    next_values, current_players, learner_side,
-                )
+            if opponents is not None:
+                # A continuing direct lane always bootstraps from the other
+                # color. Terminal/truncated transitions ignore this fallback.
+                last_side = np.where(direct, 1 - current_players, learner_side) if direct is not None else learner_side
+                next_values = sign_correct_bootstrap(next_values, current_players, last_side)
             else:
-                # No-league self-play: every Shogi ply alternates side. The
-                # final transition's mover was pre_players_for_last_step;
-                # next_values is V at the post-step current_players (= opposite),
-                # so negate to convert into mover-of-last-step perspective.
-                # Fill the (T-1) interior bootstrap overrides with the same
-                # alternating-perspective rule (-values[t+1]) for non-terminal
-                # continuing transitions.
+                # Full-batch direct play: every ply changes perspective.
+                # Only league presets express discounts per two-ply decision.
                 next_values = -next_values
-                self.buffer.fill_alternating_perspective_overrides()
+                self.buffer.fill_alternating_perspective_overrides(match_league_horizon=league is not None)
 
             # Count labelled decisions when the game ends, even if it spanned
             # rollouts. Dividing by the current actor batch can exceed 100%.
@@ -1656,8 +1365,7 @@ class KataGoTrainingLoop:
                 epoch_i, terminated_count, truncated_count,
             )
 
-            if matchups is not None:
-                matchups.log_epoch(epoch_i)
+            learner_games = opponents.log_epoch(epoch_i) if opponents is not None else 0
 
             if self.lr_step is not None:
                 after, target = self.lr_step
@@ -1759,7 +1467,6 @@ class KataGoTrainingLoop:
             if self.dist_ctx.is_main:
                 # Metrics and logging
                 ended = terminated_count + truncated_count
-                learner_games = ended if self._current_opponent is not None else 0
                 metrics: dict[str, object] = {
                     **losses,
                     "epoch": epoch_i, "step": self.global_step,
@@ -1797,7 +1504,7 @@ class KataGoTrainingLoop:
                 # Per-epoch timing breakdown — diagnose which phase is growing.
                 _rollout_s = _t_rollout_end - _t_rollout_start
                 _update_s = _t_update_end - _t_update_start
-                _n_opps = len(self._opponent_models) if self._opponent_models else 0
+                _n_opps = len(opponents.models) if opponents is not None else 0
                 logger.info(
                     "Epoch %d timing | rollout=%.1fs (inference=%.1fs env=%.1fs book=%.1fs) "
                     "update=%.1fs | opponents=%d buf=%d",
@@ -1945,7 +1652,7 @@ class KataGoTrainingLoop:
             self._last_heartbeat = now
             self._telemetry.heartbeat(self.epoch, self.global_step, self._phase)
 
-    def _maybe_write_snapshots(self) -> None:
+    def _maybe_write_snapshots(self, opponents: RolloutOpponents | None) -> None:
         if self._telemetry is None or self.moves_per_minute <= 0:
             return
         now = time.monotonic()
@@ -1960,7 +1667,7 @@ class KataGoTrainingLoop:
         # tree of Python dictionaries/lists, which the writer owns from here.
         self._telemetry.snapshots(
             self.vecenv.get_spectator_data(), self.latest_values,
-            self._current_opponent_entry.id if self._current_opponent_entry is not None else None,
+            tuple(opponents.opponent_ids) if opponents is not None else None,
         )
 
 

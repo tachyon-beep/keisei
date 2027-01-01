@@ -134,6 +134,30 @@ def test_cli_reports_matched_replay_with_fixed_legacy_toml(policy, tmp_path, mon
     assert second["long"]["live_at_short"]["truncations"] == 8
 
 
+def test_single_condition_keeps_initial_separate_from_first_candidate(policy, tmp_path, monkeypatch, capsys):
+    initial = tmp_path / "initial.pt"
+    paths = [tmp_path / arm / "epoch_01099.pt" for arm in ("control", "stable")]
+    for path in [initial, *paths]:
+        path.parent.mkdir(exist_ok=True)
+        torch.save(policy.state_dict(), path)
+    config = tmp_path / "train.toml"
+    config.write_text('[model]\narchitecture="mlp"\n[model.params]\nhidden_sizes=[4]\n')
+    monkeypatch.setattr(sys, "argv", [
+        "paired_evaluation", "--initial", str(initial), "--candidate", str(paths[0]), "--candidate", str(paths[1]),
+        "--reference", str(initial), "--config", str(config), "--openings", "2", "--opening-plies", "1", "--short-ply", "2",
+        "--short-only",
+    ])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    control, stable = report["results"]
+    assert [control["candidate"], stable["candidate"]] == list(map(str, paths))
+    assert report["initial"]["candidate"] == str(initial) and report["long_ply"] is None
+    assert "long" not in control and "score_minus_first" not in control["short"]
+    assert control["short"]["score_minus_initial"]["openings"] == stable["short"]["score_minus_first"]["openings"] == 2
+    assert stable["short"]["records"] == control["short"]["records"] == report["initial"]["short"]["records"]
+    assert stable["short"]["truncations"] == 4 and stable["short"]["move_count_scale"] == 2
+
+
 @pytest.mark.parametrize("invalid", [{"openings": 0}, {"short_ply": 8}, {"long_ply": 512}, {"long_ply": 65536}, {"seed": -1}])
 def test_invalid_design_rejected_before_loading(tmp_path, invalid):
     with pytest.raises(ValueError, match="openings|opening_plies"):
