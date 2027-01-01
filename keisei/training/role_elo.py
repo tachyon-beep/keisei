@@ -17,53 +17,11 @@ from keisei.training.opponent_store import (
 logger = logging.getLogger(__name__)
 
 
-class RoleEloTracker:
-    """Computes and stores role-specific Elo updates.
+class RoleEloRules:
+    """Context and K-factor selection, independent of the rating store."""
 
-    Wraps the existing compute_elo_update function with role-awareness.
-    The composite elo_rating is NOT modified by this tracker — it is
-    managed independently by the existing training loop and tournament.
-    """
-
-    def __init__(self, store: OpponentStore, config: RoleEloConfig) -> None:
-        self.store = store
+    def __init__(self, config: RoleEloConfig) -> None:
         self.config = config
-
-    def update_from_result(
-        self,
-        entry_a: OpponentEntry,
-        entry_b: OpponentEntry,
-        result_score: float,
-        match_context: str,
-    ) -> None:
-        """Compute role-specific Elo deltas and write to DB atomically.
-
-        Args:
-            entry_a: First participant.
-            entry_b: Second participant.
-            result_score: 1.0 = A wins, 0.5 = draw, 0.0 = A loses.
-            match_context: One of 'frontier', 'dynamic', 'recent',
-                'historical', or 'cross_dynamic_recent'.
-
-        For the 'historical' context, only entry_a (the learner) is updated.
-        Entry_b (the historical anchor) keeps its frozen Elo.
-        """
-        column_a, column_b, k = self._resolve_context(
-            entry_a, entry_b, match_context
-        )
-
-        elo_a = self._get_entry_role_elo(entry_a, column_a)
-        # When column_b is None (historical anchor), read its elo_historical
-        # for accurate Elo math but don't persist the update.
-        read_column_b = column_b if column_b is not None else EloColumn.HISTORICAL
-        elo_b = self._get_entry_role_elo(entry_b, read_column_b)
-
-        new_a, new_b = compute_elo_update(elo_a, elo_b, result_score, k=k)
-
-        with self.store.transaction():
-            self.store.update_role_elo(entry_a.id, column_a, new_a)
-            if column_b is not None:
-                self.store.update_role_elo(entry_b.id, column_b, new_b)
 
     def columns_for_context(
         self,
@@ -76,7 +34,7 @@ class RoleEloTracker:
         Returns (column_a, column_b) where column_b is None for historical
         matches (anchor's Elo is frozen).
         """
-        col_a, col_b, _ = self._resolve_context(entry_a, entry_b, match_context)
+        col_a, col_b, _ = self.resolve_context(entry_a, entry_b, match_context)
         return col_a, col_b
 
     def k_for_context(self, match_context: str) -> float:
@@ -94,23 +52,7 @@ class RoleEloTracker:
         }
         return context_k.get(match_context, self.config.frontier_k)
 
-    def get_role_elos(self, entry_id: int) -> dict[EloColumn, float]:
-        """Returns dict of {EloColumn: elo_value} for an entry."""
-        entry = self.store.get_entry(entry_id)
-        if entry is None:
-            return {}
-        return {
-            EloColumn.FRONTIER: entry.elo_frontier,
-            EloColumn.DYNAMIC: entry.elo_dynamic,
-            EloColumn.RECENT: entry.elo_recent,
-            EloColumn.HISTORICAL: entry.elo_historical,
-        }
-
-    # ------------------------------------------------------------------
-    # Internal
-    # ------------------------------------------------------------------
-
-    def _resolve_context(
+    def resolve_context(
         self,
         entry_a: OpponentEntry,
         entry_b: OpponentEntry,
@@ -186,3 +128,36 @@ class RoleEloTracker:
             entry_b.role,
         )
         return "dynamic"
+
+
+class RoleEloTracker(RoleEloRules):
+    """Apply role-specific ratings independently of the tournament's composite Elo."""
+
+    def __init__(self, store: OpponentStore, config: RoleEloConfig) -> None:
+        super().__init__(config)
+        self.store = store
+
+    def update_from_result(
+        self,
+        entry_a: OpponentEntry,
+        entry_b: OpponentEntry,
+        result_score: float,
+        match_context: str,
+    ) -> None:
+        """Update a pair atomically. Historical anchors supply a rating but never change."""
+        column_a, column_b, k = self.resolve_context(entry_a, entry_b, match_context)
+        elo_a = self._get_entry_role_elo(entry_a, column_a)
+        elo_b = self._get_entry_role_elo(entry_b, column_b or EloColumn.HISTORICAL)
+        new_a, new_b = compute_elo_update(elo_a, elo_b, result_score, k=k)
+
+        with self.store.transaction():
+            self.store.update_role_elo(entry_a.id, column_a, new_a)
+            if column_b is not None:
+                self.store.update_role_elo(entry_b.id, column_b, new_b)
+
+    def get_role_elos(self, entry_id: int) -> dict[EloColumn, float]:
+        """Return every role rating for an entry."""
+        entry = self.store.get_entry(entry_id)
+        if entry is None:
+            return {}
+        return {column: self._get_entry_role_elo(entry, column) for column in EloColumn}

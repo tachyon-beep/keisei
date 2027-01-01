@@ -106,6 +106,40 @@ jobs:
       - name: Run fast tests
         run: .venv/bin/pytest -x --tb=short -q -n 2 -m "not slow and not integration"
 
+  postgres:
+    name: PostgreSQL 16 comparison (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install CPU dependencies and PostgreSQL driver
+        run: |
+          uv venv --python ${{ matrix.python-version }}
+          uv export --frozen --extra dev --extra sl --extra postgres --no-hashes --no-emit-project --output-file /tmp/constraints.txt
+          uv pip install --python .venv/bin/python --no-deps -c /tmp/constraints.txt torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python -c /tmp/constraints.txt -e ".[dev,sl,postgres]" ./shogi-engine/crates/shogi-gym
+      - name: Type check and exercise both database engines
+        env:
+          KEISEI_BENCH_DSN: host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=postgres dbname=postgres
+          PGPASSWORD: postgres
+        run: |
+          .venv/bin/mypy scripts/league_bench
+          .venv/bin/pytest -q tests/test_offline_league_audit.py tests/test_league_bench.py tests/test_role_elo.py tests/test_style_profiler.py
+
   rust:
     name: Rust
     runs-on: ubuntu-latest

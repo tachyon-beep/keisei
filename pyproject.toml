@@ -36,6 +36,7 @@ Issues = "https://github.com/tachyon-beep/keisei/issues"
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "pytest-xdist", "httpx", "ruff", "mypy", "types-chardet", "types-psutil", "types-tqdm"]
 sl = ["chardet>=5.0"]
+postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.scripts]
 keisei-train = "keisei.training.katago_loop:main"

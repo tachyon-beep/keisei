@@ -260,8 +260,18 @@ class StyleProfiler:
         incremental aggregation or epoch-windowed reads.
         """
         all_features = read_all_game_features(self.db_path)
-        if not all_features:
-            return 0
+        profiles = self.compute_profiles(all_features)
+        if profiles:
+            write_style_profiles(self.db_path, profiles)
+            logger.info(
+                "Style profiles recomputed: %d checkpoints (%d total game rows)",
+                len(profiles), len(all_features),
+            )
+        return len(profiles)
+
+    @classmethod
+    def compute_profiles(cls, all_features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Classify a complete snapshot using the same rules on either engine."""
 
         # Group by checkpoint_id
         by_checkpoint: dict[int, list[dict[str, Any]]] = {}
@@ -272,15 +282,12 @@ class StyleProfiler:
         # Compute raw metrics for each checkpoint
         all_metrics: dict[int, dict[str, Any]] = {}
         for cid, rows in by_checkpoint.items():
-            metrics = self._aggregate_features(rows)
+            metrics = cls._aggregate_features(rows)
             if metrics is not None:
                 all_metrics[cid] = metrics
 
-        if not all_metrics:
-            return 0
-
         # Compute league-wide percentiles
-        all_percentiles = self._compute_percentiles(all_metrics)
+        all_percentiles = cls._compute_percentiles(all_metrics)
 
         # Classify the whole league before publishing the new percentiles.
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -288,7 +295,7 @@ class StyleProfiler:
         for cid, metrics in all_metrics.items():
             percentiles = all_percentiles.get(cid, {})
             game_count = len(by_checkpoint[cid])
-            status = self._profile_status(game_count)
+            status = cls._profile_status(game_count)
 
             if status == "insufficient":
                 primary_style = None
@@ -310,15 +317,11 @@ class StyleProfiler:
                 "commentary": commentary,
             })
 
-        write_style_profiles(self.db_path, profiles)
-        logger.info(
-            "Style profiles recomputed: %d checkpoints (%d total game rows)",
-            len(profiles), len(all_features),
-        )
-        return len(profiles)
+        return profiles
 
+    @staticmethod
     def _aggregate_features(
-        self, rows: list[dict[str, Any]]
+        rows: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
         """Compute raw metric values from per-game feature rows."""
         if not rows:
@@ -417,8 +420,9 @@ class StyleProfiler:
             "draw_rate": draws_count / total if total else 0.0,
         }
 
+    @staticmethod
     def _compute_percentiles(
-        self, all_metrics: dict[int, dict[str, Any]]
+        all_metrics: dict[int, dict[str, Any]]
     ) -> dict[int, dict[str, float]]:
         """Compute league-relative percentiles for each metric across checkpoints."""
         if not all_metrics:

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- An offline league backup audit and an isolated SQLite/PostgreSQL workload comparison. These tools do not switch the training database.
 - Paired checkpoint evaluation compares both colors across common openings and move limits, including late-game conversions. The league presets now play 32 games per historical matchup.
 - Training supports a fixed learning-rate change after a chosen number of completed epochs, including on resume.
 - Sidecar tournaments and training now share an automatically managed league writer. The durable `.writer.db` inbox resumes unfinished writes on restart; keep it with the league database. Live boards, move histories and display heartbeats use a separate, disposable `.telemetry.db` so dashboard updates no longer compete with ratings.
